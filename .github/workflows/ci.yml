@@ -39,6 +39,9 @@ jobs:
       - name: Build and test
         run: ./gradlew build --stacktrace
 
+      - name: Check the unit tests ran
+        run: ls client/build/test-results/test/TEST-*.xml
+
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
