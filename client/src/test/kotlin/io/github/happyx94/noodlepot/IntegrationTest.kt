@@ -20,7 +20,7 @@ class IntegrationTest {
     private val url = System.getenv("COMFYUI_URL").orEmpty()
 
     @Test
-    fun uploadRunAndDownload() = runBlocking {
+    fun uploadRunAndDownload(): Unit = runBlocking {
         assumeTrue(url.isNotBlank(), "COMFYUI_URL not set")
         val comfy = ComfyUiClient(url)
 
@@ -34,7 +34,7 @@ class IntegrationTest {
         assertEquals("input", uploaded.type)
 
         val workflow = Workflow.parse(
-            """{"1":{"class_type":"LoadImage","inputs":{"image":"${uploaded.filename}"}},
+            """{"1":{"class_type":"LoadImage","inputs":{"image":"${uploaded.inputPath}"}},
                "2":{"class_type":"ImageInvert","inputs":{"image":["1",0]}},
                "3":{"class_type":"SaveImage","inputs":{"images":["2",0],"filename_prefix":"noodlepot_it"}}}""",
         )
