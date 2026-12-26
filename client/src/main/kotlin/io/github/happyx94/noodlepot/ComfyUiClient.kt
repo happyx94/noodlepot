@@ -10,6 +10,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -291,7 +292,8 @@ public class ComfyUiClient @JvmOverloads constructor(
         pollInterval: Duration = 1.seconds,
         onEvent: suspend (ComfyEvent) -> Unit = {},
     ): HistoryEntry = coroutineScope {
-        val socket: ReceiveChannel<ComfyEvent> = events().produceIn(this)
+        // A socket that fails to connect or drops just ends the channel; the run then polls history.
+        val socket: ReceiveChannel<ComfyEvent> = events().catch { }.produceIn(this)
         val connected = withTimeoutOrNull(CONNECT_TIMEOUT) { awaitConnected(socket) } ?: false
         if (!connected) socket.cancel()
 
