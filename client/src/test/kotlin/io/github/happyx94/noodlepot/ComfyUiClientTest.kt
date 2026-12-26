@@ -120,7 +120,7 @@ class ComfyUiClientTest {
         assertTrue(h.succeeded)
         assertEquals(listOf(FileRef("a_00001_.png", "x"), FileRef("v.mp4", "")), h.files().map { it.file })
         assertEquals(listOf("9"), h.files("images").map { it.nodeId })
-        assertEquals("execution_start", h.messages.single().first)
+        assertEquals("execution_start", h.messages.single().event)
         assertEquals("/history/p1", server.takeRequest().url.encodedPath)
     }
 
@@ -159,7 +159,7 @@ class ComfyUiClientTest {
         val body = req.text()
         assertTrue(body.contains("name=\"image\"; filename=\"cat.png\""), body)
         assertTrue(body.contains("Content-Type: image/png"), body)
-        assertTrue(body.contains("name=\"overwrite\"\r\nContent-Length: 4\r\n\r\ntrue"), body)
+        assertTrue(body.contains("name=\"overwrite\"\r\n\r\ntrue"), body)
     }
 
     @Test
@@ -193,21 +193,30 @@ class ComfyUiClientTest {
         private val events: (WebSocket) -> Unit,
         private val historyBodies: List<String>,
         private val wsWorks: Boolean = true,
+        private val queueBody: String = """{"queue_running":[[1,"p1",{},{},[]]],"queue_pending":[]}""",
     ) : Dispatcher() {
         val serverSocket = AtomicReference<WebSocket>()
         val opened = CountDownLatch(1)
         val paths = CopyOnWriteArrayList<String>()
+        val bodies = CopyOnWriteArrayList<String>()
+        val wsClientIds = CopyOnWriteArrayList<String>()
         private var historyCalls = 0
 
         override fun dispatch(request: RecordedRequest): MockResponse {
             val path = request.url.encodedPath
             paths.add("${request.method} $path")
+            bodies.add("${request.method} $path ${request.text()}")
+            if (path == "/ws") wsClientIds.add(request.url.queryParameter("clientId") ?: "")
             return when {
                 path == "/ws" && wsWorks -> MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         serverSocket.set(webSocket)
                         webSocket.send("""{"type":"status","data":{"status":{"exec_info":{"queue_remaining":0}},"sid":"c1"}}""")
                         opened.countDown()
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(1000, null)
                     }
                 }).build()
                 path == "/prompt" -> {
@@ -218,6 +227,7 @@ class ComfyUiClientTest {
                     json("""{"prompt_id":"p1","number":1,"node_errors":{}}""")
                 }
                 path == "/history/p1" -> json(historyBodies[minOf(historyCalls++, historyBodies.size - 1)])
+                path == "/queue" && request.method == "GET" -> json(queueBody)
                 path == "/queue" || path == "/interrupt" -> MockResponse.Builder().build()
                 else -> MockResponse.Builder().code(404).build()
             }
@@ -240,7 +250,7 @@ class ComfyUiClientTest {
         }, historyBodies = listOf("{}", doneHistory))
         server.dispatcher = fake
         val seen = CopyOnWriteArrayList<ComfyEvent>()
-        val h = withTimeout(10.seconds) { client().run(workflow, 20.milliseconds) { seen.add(it) } }
+        val h = withTimeout(10.seconds) { client().run(workflow, promptId = "p1", pollInterval = 20.milliseconds) { seen.add(it) } }
         assertEquals("t_00001_.png", h.files("images").single().file.filename)
         val kinds = seen.map { it::class.simpleName }
         assertEquals(
@@ -249,6 +259,12 @@ class ComfyUiClientTest {
         )
         assertEquals("image/png", (seen[4] as ComfyEvent.Preview).mimeType)
         assertEquals(listOf("GET /ws", "POST /prompt", "GET /history/p1", "GET /history/p1"), fake.paths.toList())
+        // run() uses its own socket client id, not the client's, and queues with that same id.
+        val wsId = fake.wsClientIds.single()
+        assertTrue(wsId != "c1" && wsId.isNotEmpty())
+        val prompt = Json.parseToJsonElement(fake.bodies.first { it.startsWith("POST /prompt") }.removePrefix("POST /prompt ")).jsonObject
+        assertEquals(wsId, prompt["client_id"]!!.jsonPrimitive.content)
+        assertEquals("p1", prompt["prompt_id"]!!.jsonPrimitive.content)
     }
 
     @Test
@@ -259,7 +275,7 @@ class ComfyUiClientTest {
                    "exception_message":"disk full\n","exception_type":"OSError","traceback":["a","b"]}}""",
             )
         }, historyBodies = listOf("{}"))
-        val e = assertThrows<ExecutionFailedException> { runBlocking { withTimeout(10.seconds) { client().run(workflow) } } }
+        val e = assertThrows<ExecutionFailedException> { runBlocking { withTimeout(10.seconds) { client().run(workflow, promptId = "p1") } } }
         assertEquals("2", e.nodeId)
         assertEquals("OSError", e.exceptionType)
         assertEquals(listOf("a", "b"), e.traceback)
@@ -271,7 +287,7 @@ class ComfyUiClientTest {
         server.dispatcher = FakeComfy(events = { ws ->
             ws.send("""{"type":"execution_interrupted","data":{"prompt_id":"p1","node_id":"1","node_type":"x","executed":[]}}""")
         }, historyBodies = listOf("{}"))
-        assertThrows<ExecutionInterruptedException> { runBlocking { withTimeout(10.seconds) { client().run(workflow) } } }
+        assertThrows<ExecutionInterruptedException> { runBlocking { withTimeout(10.seconds) { client().run(workflow, promptId = "p1") } } }
         Unit
     }
 
@@ -279,7 +295,7 @@ class ComfyUiClientTest {
     fun runFallsBackToPollingWithoutSocket() = runBlocking {
         val fake = FakeComfy(events = {}, historyBodies = listOf("{}", "{}", doneHistory), wsWorks = false)
         server.dispatcher = fake
-        val h = withTimeout(10.seconds) { client().run(workflow, 20.milliseconds) }
+        val h = withTimeout(10.seconds) { client().run(workflow, promptId = "p1", pollInterval = 20.milliseconds) }
         assertTrue(h.succeeded)
         assertEquals(listOf("GET /ws", "POST /prompt", "GET /history/p1", "GET /history/p1", "GET /history/p1"), fake.paths.toList())
     }
@@ -289,7 +305,7 @@ class ComfyUiClientTest {
         val failed =
             """{"p1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_error",{"prompt_id":"p1","node_id":"1","node_type":"EmptyImage","exception_message":"boom","exception_type":"ValueError","traceback":[]}]]}}}"""
         server.dispatcher = FakeComfy(events = {}, historyBodies = listOf(failed), wsWorks = false)
-        val e = assertThrows<ExecutionFailedException> { runBlocking { withTimeout(10.seconds) { client().run(workflow) } } }
+        val e = assertThrows<ExecutionFailedException> { runBlocking { withTimeout(10.seconds) { client().run(workflow, promptId = "p1") } } }
         assertEquals("ValueError", e.exceptionType)
     }
 
@@ -297,11 +313,47 @@ class ComfyUiClientTest {
     fun cancelledRunCleansUpOnServer() = runBlocking {
         val fake = FakeComfy(events = {}, historyBodies = listOf("{}"))
         server.dispatcher = fake
-        val r = withTimeoutOrNull(1.seconds) { client().run(workflow, 50.milliseconds) }
+        val r = withTimeoutOrNull(1.seconds) { client().run(workflow, promptId = "p1", pollInterval = 50.milliseconds) }
         assertNull(r)
         val paths = fake.paths.toList()
-        assertTrue(paths.contains("POST /queue"), paths.toString())
-        assertTrue(paths.contains("POST /interrupt"), paths.toString())
+        val bodies = fake.bodies.toList()
+        assertTrue(bodies.contains("""POST /queue {"delete":["p1"]}"""), bodies.toString())
+        assertTrue(bodies.contains("""POST /interrupt {"prompt_id":"p1"}"""), bodies.toString())
+    }
+
+    @Test
+    fun runFallsBackWhenSocketDropsMidway() = runBlocking {
+        val fake = FakeComfy(events = { ws ->
+            ws.send("""{"type":"execution_start","data":{"prompt_id":"p1"}}""")
+            ws.close(1001, "going away")
+        }, historyBodies = listOf("{}", doneHistory))
+        server.dispatcher = fake
+        val h = withTimeout(10.seconds) { client().run(workflow, promptId = "p1", pollInterval = 20.milliseconds) }
+        assertTrue(h.succeeded)
+    }
+
+    @Test
+    fun oldServerExecutingNullEndsRun() = runBlocking {
+        server.dispatcher = FakeComfy(events = { ws ->
+            ws.send("""{"type":"executing","data":{"node":"1","prompt_id":"p1"}}""")
+            ws.send("""{"type":"executing","data":{"node":null,"prompt_id":"p1"}}""")
+        }, historyBodies = listOf(doneHistory))
+        val h = withTimeout(10.seconds) { client().run(workflow, promptId = "p1") }
+        assertTrue(h.succeeded)
+    }
+
+    @Test
+    fun lostPromptThrows() = runBlocking {
+        server.dispatcher = FakeComfy(
+            events = {},
+            historyBodies = listOf("{}"),
+            wsWorks = false,
+            queueBody = """{"queue_running":[],"queue_pending":[]}""",
+        )
+        assertThrows<PromptLostException> {
+            runBlocking { withTimeout(10.seconds) { client().run(workflow, promptId = "p1", pollInterval = 10.milliseconds) } }
+        }
+        Unit
     }
 
     @Test

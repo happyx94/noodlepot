@@ -1,6 +1,5 @@
 package io.github.happyx94.noodlepot
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -13,6 +12,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -38,6 +38,7 @@ import okio.ByteString
 import java.io.IOException
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration
@@ -78,9 +79,10 @@ public class ComfyUiClient @JvmOverloads constructor(
     /**
      * Queue a workflow. Returns as soon as the server accepted it; use [run] to also wait for the result.
      *
-     * @param promptId optional id to use instead of a server-made one. Newer servers require a lowercase UUID.
+     * @param promptId id to use instead of a server-made one. Recent servers require a lowercase UUID.
      * @param front put it at the front of the queue.
      * @param extraData extra fields for `extra_data`, for example `extra_pnginfo`.
+     * @param partialExecutionTargets only run these output nodes (supported by recent servers).
      * @throws PromptRejectedException if the server refused the workflow.
      */
     public suspend fun queuePrompt(
@@ -88,13 +90,26 @@ public class ComfyUiClient @JvmOverloads constructor(
         promptId: String? = null,
         front: Boolean = false,
         extraData: JsonObject? = null,
+        partialExecutionTargets: List<String>? = null,
+    ): QueuedPrompt = queuePrompt(workflow, promptId, front, extraData, partialExecutionTargets, clientId)
+
+    private suspend fun queuePrompt(
+        workflow: Workflow,
+        promptId: String?,
+        front: Boolean,
+        extraData: JsonObject?,
+        partialExecutionTargets: List<String>?,
+        socketClientId: String,
     ): QueuedPrompt {
         val body = buildJsonObject {
             put("prompt", workflow.toJson())
-            put("client_id", clientId)
+            put("client_id", socketClientId)
             if (promptId != null) put("prompt_id", promptId)
             if (front) put("front", true)
             if (extraData != null) put("extra_data", extraData)
+            if (partialExecutionTargets != null) {
+                put("partial_execution_targets", JsonArray(partialExecutionTargets.map { JsonPrimitive(it) }))
+            }
         }
         val res = exchange(post(listOf("prompt"), body)) { code, text -> promptError(code, text) }
         val o = parse(res).obj() ?: throw IOException("unexpected /prompt response")
@@ -128,9 +143,10 @@ public class ComfyUiClient @JvmOverloads constructor(
 
     // ---- history and outputs ----
 
-    /** Recent history, oldest first as the server lists it. */
-    public suspend fun history(maxItems: Int? = null): List<HistoryEntry> {
-        val o = parse(exchange(get(listOf("history"), "max_items" to maxItems?.toString()))).obj() ?: EMPTY_OBJECT
+    /** Recent history, oldest first as the server lists it. [offset] skips that many of the newest entries. */
+    public suspend fun history(maxItems: Int? = null, offset: Int? = null): List<HistoryEntry> {
+        val q = get(listOf("history"), "max_items" to maxItems?.toString(), "offset" to offset?.toString())
+        val o = parse(exchange(q)).obj() ?: EMPTY_OBJECT
         return HistoryEntry.from(o)
     }
 
@@ -154,7 +170,9 @@ public class ComfyUiClient @JvmOverloads constructor(
 
     /** Stream a file to [out] and return the number of bytes written. [out] is not closed. */
     public suspend fun download(file: FileRef, out: OutputStream): Long =
-        withContext(Dispatchers.IO) { send(get(viewUrl(file))).use { it.body.byteStream().copyTo(out) } }
+        withContext(Dispatchers.IO) {
+            send(get(viewUrl(file))).use { r -> runInterruptible { r.body.byteStream().copyTo(out) } }
+        }
 
     /** The `/view` URL for a file, for handing to an image loader. */
     public fun viewUrl(file: FileRef): HttpUrl =
@@ -236,16 +254,24 @@ public class ComfyUiClient @JvmOverloads constructor(
     // ---- websocket ----
 
     /**
-     * Websocket events for this [clientId]. Each collector opens its own socket; it closes when collection
-     * stops. The flow ends normally if the server closes the socket and fails if the connection breaks.
+     * Websocket events for this [clientId]. The socket opens when collection starts and closes when it stops.
+     * The flow ends normally if the server closes the socket and fails if the connection breaks.
      *
-     * The server sends prompt events to the socket of the client id the prompt was queued with, so queue
-     * with this client (or the same [clientId]) to see them.
+     * The server keeps one socket per client id: a second socket with the same id silently replaces the first,
+     * which then gets no more events. Collect this once per client. [run] uses its own client id, so it doesn't
+     * interfere with a collector here.
+     *
+     * The server sends prompt events to the socket whose client id queued the prompt, so prompts queued with
+     * [queuePrompt] on this client show up here.
      */
-    public fun events(): Flow<ComfyEvent> = callbackFlow {
-        val request = Request.Builder().url(url(listOf("ws"), "clientId" to clientId)).build()
-        val socket = httpClient.newWebSocket(request, object : WebSocketListener() {
+    public fun events(): Flow<ComfyEvent> = events(clientId)
+
+    private fun events(socketClientId: String): Flow<ComfyEvent> = callbackFlow {
+        val request = Request.Builder().url(url(listOf("ws"), "clientId" to socketClientId)).build()
+        val socket = socketClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                // Ask for previews that say which prompt and node they belong to.
+                webSocket.send("""{"type":"feature_flags","data":{"supports_preview_metadata":true}}""")
                 trySendBlocking(ComfyEvent.Connected)
             }
 
@@ -274,60 +300,100 @@ public class ComfyUiClient @JvmOverloads constructor(
         awaitClose { socket.close(1000, null) }
     }
 
+    // Pings keep half-open connections from hanging forever; the server answers them on its own.
+    private val socketClient: OkHttpClient by lazy { httpClient.newBuilder().pingInterval(20, TimeUnit.SECONDS).build() }
+
     /**
      * Queue [workflow], wait for it to finish and return its history entry.
      *
-     * Progress comes from the websocket. If the socket can't connect or drops, this falls back to polling
-     * `/history` every [pollInterval]. Wrap the call in `withTimeout` to bound the wait. If the calling
-     * coroutine is cancelled, the prompt is removed from the queue or interrupted on the server.
+     * Progress comes from a websocket opened for this call only. If the socket can't connect or drops, this
+     * polls `/history` every [pollInterval] instead. It also checks history now and then while following the
+     * socket, so a silent socket can't stall it. Wrap the call in `withTimeout` to bound the wait.
      *
-     * @param onEvent called for websocket events that belong to this prompt, plus queue status and previews
-     *   that carry no prompt id.
+     * If the call ends early (cancelled, `onEvent` threw, network error) the prompt is removed from the
+     * queue or interrupted on the server, best effort.
+     *
+     * @param promptId id for the prompt; a new lowercase UUID by default.
+     * @param onEvent called for websocket events that belong to this prompt, plus queue status and progress
+     *   text that carry no prompt id.
      * @throws PromptRejectedException if the server refused the workflow.
      * @throws ExecutionFailedException if a node failed.
      * @throws ExecutionInterruptedException if the prompt was interrupted.
+     * @throws PromptLostException if the prompt disappeared from the queue without any history.
      */
     public suspend fun run(
         workflow: Workflow,
+        promptId: String = UUID.randomUUID().toString(),
+        front: Boolean = false,
+        extraData: JsonObject? = null,
         pollInterval: Duration = 1.seconds,
         onEvent: suspend (ComfyEvent) -> Unit = {},
     ): HistoryEntry = coroutineScope {
+        val socketClientId = UUID.randomUUID().toString()
         // A socket that fails to connect or drops just ends the channel; the run then polls history.
-        val socket: ReceiveChannel<ComfyEvent> = events().catch { }.produceIn(this)
-        val connected = withTimeoutOrNull(CONNECT_TIMEOUT) { awaitConnected(socket) } ?: false
+        val socket: ReceiveChannel<ComfyEvent> = events(socketClientId).catch { }.produceIn(this)
+        val early = ArrayList<ComfyEvent>()
+        val connected = withTimeoutOrNull(CONNECT_TIMEOUT) { awaitRegistered(socket, early) } ?: false
         if (!connected) socket.cancel()
 
-        val queued = queuePrompt(workflow)
-        val id = queued.promptId
         try {
-            if (connected) followSocket(socket, id, onEvent)
+            queuePrompt(workflow, promptId, front, extraData, null, socketClientId)
+            for (e in early) onEvent(e)
+            if (connected) followSocket(socket, promptId, pollInterval, onEvent)
             socket.cancel()
-            awaitHistory(id, pollInterval)
-        } catch (e: CancellationException) {
-            withContext(NonCancellable) {
-                try {
-                    deleteFromQueue(listOf(id))
-                    interrupt(id)
-                } catch (_: IOException) {
-                    // Best effort; the server may be gone.
+            awaitHistory(promptId, pollInterval)
+        } catch (e: Throwable) {
+            val finished = e is ExecutionFailedException || e is ExecutionInterruptedException ||
+                e is PromptRejectedException || e is PromptLostException
+            if (!finished) {
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(CLEANUP_TIMEOUT) {
+                        try {
+                            deleteFromQueue(listOf(promptId))
+                            interrupt(promptId)
+                        } catch (_: IOException) {
+                            // Best effort; the server may be gone.
+                        }
+                    }
                 }
             }
             throw e
         }
     }
 
-    private suspend fun awaitConnected(socket: ReceiveChannel<ComfyEvent>): Boolean {
+    /**
+     * Waits for the server's first message. The server registers the socket under its client id before
+     * sending it, so prompts queued after this reach the socket.
+     */
+    private suspend fun awaitRegistered(socket: ReceiveChannel<ComfyEvent>, early: MutableList<ComfyEvent>): Boolean {
         while (true) {
-            val r = socket.receiveCatching()
-            if (r.isClosed) return false
-            if (r.getOrNull() is ComfyEvent.Connected) return true
+            val e = socket.receiveCatching().getOrNull() ?: return false
+            if (e is ComfyEvent.Connected) continue
+            early.add(e)
+            if (e is ComfyEvent.Status) return true
         }
     }
 
-    /** Returns when the prompt finished, or when the socket ended without saying (caller then polls). */
-    private suspend fun followSocket(socket: ReceiveChannel<ComfyEvent>, id: String, onEvent: suspend (ComfyEvent) -> Unit) {
+    /**
+     * Returns when the prompt finished, when history shows it done, or when the socket ended without saying
+     * (the caller then polls).
+     */
+    private suspend fun followSocket(
+        socket: ReceiveChannel<ComfyEvent>,
+        id: String,
+        pollInterval: Duration,
+        onEvent: suspend (ComfyEvent) -> Unit,
+    ) {
+        val check = maxOf(SOCKET_HISTORY_CHECK, pollInterval)
         while (true) {
-            val e = socket.receiveCatching().getOrNull() ?: return
+            val r = withTimeoutOrNull(check) { socket.receiveCatching() }
+            if (r == null) {
+                // Quiet for a while: make sure the prompt didn't finish without us hearing.
+                val h = history(id)
+                if (h != null && (h.completed || h.statusText != null)) return
+                continue
+            }
+            val e = r.getOrNull() ?: return
             val pid = e.promptId
             if (pid != null && pid != id) continue
             if (e is ComfyEvent.Connected) continue
@@ -346,26 +412,36 @@ public class ComfyUiClient @JvmOverloads constructor(
     /** Poll until the history entry is complete. The server writes history just after it reports success. */
     private suspend fun awaitHistory(id: String, pollInterval: Duration): HistoryEntry {
         var wait = 50.milliseconds
+        var missing = 0
+        var polls = 0
         while (true) {
             val h = history(id)
             if (h != null && (h.completed || h.statusText != null)) {
                 if (h.statusText == "error") throw failureFrom(id, h)
                 return h
             }
+            // Every few polls, check the prompt is still queued. Gone from both queue and history means lost.
+            if (h == null && ++polls % 5 == 0) {
+                val q = queue()
+                val known = (q.running + q.pending).any { it.promptId == id }
+                missing = if (known) 0 else missing + 1
+                if (missing >= 3 && history(id) == null) throw PromptLostException(id)
+            }
             delay(wait)
             wait = minOf(wait * 2, pollInterval)
         }
     }
 
-    private fun failureFrom(id: String, h: HistoryEntry): IOException {
-        for ((event, data) in h.messages) {
-            if (event == "execution_error") {
+    private fun failureFrom(id: String, h: HistoryEntry): NoodlepotException {
+        for (m in h.messages) {
+            val data = m.data
+            if (m.event == "execution_error") {
                 return ExecutionFailedException(
                     id, data["node_id"].str(), data["node_type"].str(), data["exception_type"].str(),
                     data["exception_message"].str(), data["traceback"].strings(),
                 )
             }
-            if (event == "execution_interrupted") return ExecutionInterruptedException(id, data["node_id"].str())
+            if (m.event == "execution_interrupted") return ExecutionInterruptedException(id, data["node_id"].str())
         }
         return ExecutionFailedException(id, null, null, null, null, emptyList())
     }
@@ -420,6 +496,8 @@ public class ComfyUiClient @JvmOverloads constructor(
     private companion object {
         val JSON = "application/json".toMediaType()
         val CONNECT_TIMEOUT = 10.seconds
+        val CLEANUP_TIMEOUT = 5.seconds
+        val SOCKET_HISTORY_CHECK = 10.seconds
         const val MAX_ERROR_BODY = 4000
 
         fun clip(text: String) = if (text.length <= MAX_ERROR_BODY) text else text.take(MAX_ERROR_BODY) + "..."

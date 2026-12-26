@@ -13,6 +13,12 @@ public class FileRef(
     public val subfolder: String = "",
     public val type: String = OUTPUT,
 ) {
+    /**
+     * The value a `LoadImage`-style node expects for this file: `subfolder/filename`, or just the filename
+     * when there is no subfolder.
+     */
+    public val inputPath: String get() = if (subfolder.isEmpty()) filename else "$subfolder/$filename"
+
     override fun equals(other: Any?): Boolean =
         other is FileRef && other.filename == filename && other.subfolder == subfolder && other.type == type
 
@@ -33,7 +39,7 @@ public class FileRef(
 }
 
 /** One file listed under a node's output in a history entry, such as an image, video or audio file. */
-public class OutputFile(
+public class OutputFile internal constructor(
     /** The node that produced it. */
     public val nodeId: String,
     /** The output key it was listed under, for example `images`, `gifs`, `video` or `audio`. */
@@ -44,7 +50,7 @@ public class OutputFile(
 }
 
 /** The server's answer to a queued prompt. */
-public class QueuedPrompt(
+public class QueuedPrompt internal constructor(
     public val promptId: String,
     /** Queue position number the server gave it. */
     public val number: Double,
@@ -55,7 +61,7 @@ public class QueuedPrompt(
 }
 
 /** One finished (or failed) prompt from `/history`. [raw] has everything the server sent. */
-public class HistoryEntry(
+public class HistoryEntry internal constructor(
     public val promptId: String,
     public val raw: JsonObject,
 ) {
@@ -74,12 +80,12 @@ public class HistoryEntry(
     public val outputs: Map<String, JsonObject>
         get() = raw["outputs"].obj()?.mapNotNull { (k, v) -> v.obj()?.let { k to it } }?.toMap() ?: emptyMap()
 
-    /** Status messages, as `(event, data)` pairs, for example `execution_error`. */
-    public val messages: List<Pair<String, JsonObject>>
+    /** Status messages the server recorded, for example `execution_start` and `execution_error`. */
+    public val messages: List<StatusMessage>
         get() = status?.get("messages").arr()?.mapNotNull { m ->
             val a = m.arr() ?: return@mapNotNull null
             val name = a.getOrNull(0).str() ?: return@mapNotNull null
-            name to (a.getOrNull(1).obj() ?: EMPTY_OBJECT)
+            StatusMessage(name, a.getOrNull(1).obj() ?: EMPTY_OBJECT)
         } ?: emptyList()
 
     /** Every file in [outputs], in node order. Skips UI-only entries without a filename. */
@@ -102,7 +108,7 @@ public class HistoryEntry(
 }
 
 /** One item in the server queue. */
-public class QueueItem(
+public class QueueItem internal constructor(
     public val number: Double,
     public val promptId: String,
     /** The full queue tuple as the server sent it: number, prompt id, prompt, extra data, outputs. */
@@ -120,7 +126,7 @@ public class QueueItem(
 }
 
 /** What `/queue` returned. */
-public class QueueState(
+public class QueueState internal constructor(
     public val running: List<QueueItem>,
     public val pending: List<QueueItem>,
 ) {
@@ -128,7 +134,7 @@ public class QueueState(
 }
 
 /** A compute device from `/system_stats`. Sizes are bytes. */
-public class Device(
+public class Device internal constructor(
     public val name: String,
     public val type: String,
     public val vramTotal: Long?,
@@ -138,7 +144,7 @@ public class Device(
 }
 
 /** What `/system_stats` returned. [raw] has the full response. */
-public class SystemStats(public val raw: JsonObject) {
+public class SystemStats internal constructor(public val raw: JsonObject) {
     private val system get() = raw["system"].obj()
 
     public val comfyuiVersion: String? get() = system?.get("comfyui_version").str()
@@ -152,4 +158,13 @@ public class SystemStats(public val raw: JsonObject) {
         } ?: emptyList()
 
     override fun toString(): String = "SystemStats(comfyuiVersion=$comfyuiVersion, devices=${devices.size})"
+}
+
+/** One entry of a history entry's status messages. */
+public class StatusMessage internal constructor(
+    /** Event name, for example `execution_error`. */
+    public val event: String,
+    public val data: JsonObject,
+) {
+    override fun toString(): String = "StatusMessage($event)"
 }

@@ -28,7 +28,7 @@ for (out in result.files("images")) {
 }
 ```
 
-`run` opens the websocket first, queues the prompt, waits for it to finish and returns the history entry. If the socket can't connect it polls `/history` instead. It throws `PromptRejectedException` when validation fails (with the per-node errors), `ExecutionFailedException` when a node fails and `ExecutionInterruptedException` when the prompt is interrupted. Cancel the coroutine and the prompt is removed from the queue or interrupted on the server. Bound the wait with `withTimeout`.
+`run` opens its own websocket, queues the prompt, waits for it to finish and returns the history entry. If the socket can't connect or drops it polls `/history` instead. It throws `PromptRejectedException` when validation fails (with the per-node errors), `ExecutionFailedException` when a node fails, `ExecutionInterruptedException` when the prompt is interrupted and `PromptLostException` if the prompt vanishes from the queue without history. All of them extend `NoodlepotException`, an `IOException`. If the call ends early (cancelled, or your callback throws) the prompt is removed from the queue or interrupted on the server. Bound the wait with `withTimeout`.
 
 Node ids are strings from the exported file. When you don't want to hard-code them, `findByClass("KSampler")` and `findByTitle("Positive")` look them up. Titles come from `_meta.title`, so renaming a node in the editor gives it a stable handle.
 
@@ -36,14 +36,14 @@ Node ids are strings from the exported file. When you don't want to hard-code th
 
 ```kotlin
 val ref = comfy.uploadImage(File("cat.png").readBytes(), "cat.png")
-val w = workflow.withInput("10", "image", ref.filename)   // a LoadImage node
+val w = workflow.withInput("10", "image", ref.inputPath)   // a LoadImage node
 ```
 
-The server can rename the upload when a file with that name exists, so use the returned `ref.filename`. `uploadMask` uploads a mask for an image already on the server.
+The server can rename the upload when a file with that name exists, so use the returned ref. `inputPath` includes the subfolder when there is one. `uploadMask` uploads a mask for an image already on the server; if that image doesn't exist the server still answers 200 but writes nothing.
 
 ## Events
 
-`events()` is a cold `Flow<ComfyEvent>`. Each collector opens its own socket and closes it when collection stops.
+`events()` is a cold `Flow<ComfyEvent>` that opens a socket when collection starts and closes it when collection stops. The server keeps one socket per client id and a second one silently takes over, so collect it once per `ComfyUiClient`. `run` uses a separate id and doesn't clash. New event types may show up in minor releases, so keep an `else` branch.
 
 ```kotlin
 comfy.events().collect { e ->
@@ -88,9 +88,11 @@ val comfy = ComfyUiClient("https://example.com/comfy", http)
 
 A path prefix in the base URL is kept for every call, including the websocket. OkHttp drops `Authorization` when a redirect goes to another host, but not other headers, so turn off redirects (`followRedirects(false)`) if you send something else.
 
+OkHttp's default read timeout is 10 seconds. `/object_info` on a server with many custom nodes, or validating a large prompt, can take longer, so raise it on the client you pass in if needed.
+
 ## Compatibility
 
-- JVM 11+ and Android. Kotlin 2.x.
+- JVM 11+ and Android. Built with Kotlin 2.4, so Kotlin callers need 2.3 or newer.
 - Tested in CI against ComfyUI v0.50.0 running on CPU: upload, run, websocket events, download and a rejected prompt.
 
 ## License

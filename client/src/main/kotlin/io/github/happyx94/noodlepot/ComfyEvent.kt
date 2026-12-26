@@ -8,6 +8,8 @@ import java.nio.ByteBuffer
 /**
  * A message from the ComfyUI websocket. Events about a prompt carry its [promptId]; [Status] and
  * [Connected] don't belong to any prompt.
+ *
+ * New event types may be added in minor releases. Keep an `else` branch when you `when` over these.
  */
 public sealed class ComfyEvent {
     /** The prompt this event is about, when the server said. */
@@ -19,31 +21,31 @@ public sealed class ComfyEvent {
     }
 
     /** Queue status. [sid] is set on the first status after connecting. */
-    public class Status(public val queueRemaining: Int?, public val sid: String?) : ComfyEvent() {
-        override fun toString(): String = "Status(queueRemaining=$queueRemaining)"
+    public class Status internal constructor(public val queueRemaining: Int?, public val sid: String?) : ComfyEvent() {
+        override fun toString(): String = "Status(queueRemaining=$queueRemaining, sid=$sid)"
     }
 
-    public class ExecutionStart(override val promptId: String?) : ComfyEvent() {
+    public class ExecutionStart internal constructor(override val promptId: String?) : ComfyEvent() {
         override fun toString(): String = "ExecutionStart($promptId)"
     }
 
     /** These nodes were skipped because their cached output was reused. */
-    public class ExecutionCached(override val promptId: String?, public val nodes: List<String>) : ComfyEvent() {
+    public class ExecutionCached internal constructor(override val promptId: String?, public val nodes: List<String>) : ComfyEvent() {
         override fun toString(): String = "ExecutionCached($promptId, $nodes)"
     }
 
     /** A node started running. A null [node] from older servers means the prompt is done. */
-    public class Executing(override val promptId: String?, public val node: String?, public val displayNode: String?) : ComfyEvent() {
+    public class Executing internal constructor(override val promptId: String?, public val node: String?, public val displayNode: String?) : ComfyEvent() {
         override fun toString(): String = "Executing($promptId, $node)"
     }
 
     /** Step progress inside a node, such as sampler steps. */
-    public class Progress(override val promptId: String?, public val node: String?, public val value: Int, public val max: Int) : ComfyEvent() {
+    public class Progress internal constructor(override val promptId: String?, public val node: String?, public val value: Int, public val max: Int) : ComfyEvent() {
         override fun toString(): String = "Progress($promptId, $node, $value/$max)"
     }
 
     /** A node finished and produced [output], for example `{"images": [...]}`. */
-    public class Executed(override val promptId: String?, public val node: String, public val output: JsonObject) : ComfyEvent() {
+    public class Executed internal constructor(override val promptId: String?, public val node: String, public val output: JsonObject) : ComfyEvent() {
         /** Files in [output]. */
         public val files: List<FileRef>
             get() = output.values.flatMap { v -> v.arr()?.mapNotNull { FileRef.from(it.obj()) } ?: emptyList() }
@@ -51,11 +53,11 @@ public sealed class ComfyEvent {
         override fun toString(): String = "Executed($promptId, $node)"
     }
 
-    public class ExecutionSuccess(override val promptId: String?) : ComfyEvent() {
+    public class ExecutionSuccess internal constructor(override val promptId: String?) : ComfyEvent() {
         override fun toString(): String = "ExecutionSuccess($promptId)"
     }
 
-    public class ExecutionError(
+    public class ExecutionError internal constructor(
         override val promptId: String?,
         public val nodeId: String?,
         public val nodeType: String?,
@@ -66,12 +68,12 @@ public sealed class ComfyEvent {
         override fun toString(): String = "ExecutionError($promptId, $nodeId, $exceptionType: $exceptionMessage)"
     }
 
-    public class ExecutionInterrupted(override val promptId: String?, public val nodeId: String?) : ComfyEvent() {
+    public class ExecutionInterrupted internal constructor(override val promptId: String?, public val nodeId: String?) : ComfyEvent() {
         override fun toString(): String = "ExecutionInterrupted($promptId, $nodeId)"
     }
 
     /** A live preview image while a sampler runs. [mimeType] is `image/jpeg` or `image/png`. */
-    public class Preview(
+    public class Preview internal constructor(
         public val mimeType: String,
         public val bytes: ByteArray,
         override val promptId: String?,
@@ -81,12 +83,16 @@ public sealed class ComfyEvent {
     }
 
     /** Progress text a node sent, for example from a downloader node. */
-    public class Text(public val nodeId: String, public val text: String) : ComfyEvent() {
+    public class Text internal constructor(public val nodeId: String, public val text: String) : ComfyEvent() {
         override fun toString(): String = "Text($nodeId, $text)"
     }
 
     /** Anything this library doesn't model yet. Binary messages show up with type `binary:<n>`. */
-    public class Unknown(public val type: String, public val data: JsonElement?) : ComfyEvent() {
+    public class Unknown internal constructor(
+        public val type: String,
+        public val data: JsonElement?,
+        override val promptId: String? = null,
+    ) : ComfyEvent() {
         override fun toString(): String = "Unknown($type)"
     }
 
@@ -110,7 +116,7 @@ public sealed class ComfyEvent {
                 "progress" -> Progress(pid, data["node"].str(), data["value"].int() ?: 0, data["max"].int() ?: 0)
                 "executed" -> {
                     val node = data["node"].str()
-                    if (node == null) Unknown(type, msg["data"]) else Executed(pid, node, data["output"].obj() ?: EMPTY_OBJECT)
+                    if (node == null) Unknown(type, msg["data"], pid) else Executed(pid, node, data["output"].obj() ?: EMPTY_OBJECT)
                 }
                 "execution_success" -> ExecutionSuccess(pid)
                 "execution_error" -> ExecutionError(
@@ -122,7 +128,7 @@ public sealed class ComfyEvent {
                     data["traceback"].strings(),
                 )
                 "execution_interrupted" -> ExecutionInterrupted(pid, data["node_id"].str())
-                else -> Unknown(type, msg["data"])
+                else -> Unknown(type, msg["data"], pid)
             }
         }
 
