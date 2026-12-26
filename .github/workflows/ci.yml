@@ -106,7 +106,7 @@ jobs:
       - name: Check the tests ran
         run: |
           f=client/build/test-results/test/TEST-io.github.happyx94.noodlepot.IntegrationTest.xml
-          grep -q 'tests="2"' "$f" && grep -q 'skipped="0"' "$f" && grep -q 'failures="0"' "$f" && grep -q 'errors="0"' "$f" || { cat "$f"; exit 1; }
+          grep -q 'tests="4"' "$f" && grep -q 'skipped="0"' "$f" && grep -q 'failures="0"' "$f" && grep -q 'errors="0"' "$f" || { cat "$f"; exit 1; }
 
       - name: Server log
         if: always()
