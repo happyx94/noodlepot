@@ -1,0 +1,98 @@
+# noodlepot
+
+Kotlin client for the [ComfyUI](https://github.com/Comfy-Org/ComfyUI) server API. Queue a workflow, follow its progress over the websocket, then download the outputs. Built on OkHttp, coroutines and kotlinx.serialization. Works on the JVM and Android.
+
+Unofficial. Not affiliated with or endorsed by Comfy Org.
+
+```kotlin
+implementation("io.github.happyx94:noodlepot:0.1.0")
+```
+
+## Run a workflow
+
+Export the workflow from ComfyUI with **Workflow > Export (API)**. The regular save format is for the editor and the server won't run it.
+
+```kotlin
+val comfy = ComfyUiClient("http://127.0.0.1:8188")
+
+val workflow = Workflow.parse(File("workflow_api.json").readText())
+    .withInput("6", "text", "a lighthouse at dusk, oil painting")
+    .withInput("3", "seed", 42)
+
+val result = comfy.run(workflow) { event ->
+    if (event is ComfyEvent.Progress) println("${event.node}: ${event.value}/${event.max}")
+}
+
+for (out in result.files("images")) {
+    File(out.file.filename).writeBytes(comfy.view(out.file))
+}
+```
+
+`run` opens the websocket first, queues the prompt, waits for it to finish and returns the history entry. If the socket can't connect it polls `/history` instead. It throws `PromptRejectedException` when validation fails (with the per-node errors), `ExecutionFailedException` when a node fails and `ExecutionInterruptedException` when the prompt is interrupted. Cancel the coroutine and the prompt is removed from the queue or interrupted on the server. Bound the wait with `withTimeout`.
+
+Node ids are strings from the exported file. When you don't want to hard-code them, `findByClass("KSampler")` and `findByTitle("Positive")` look them up. Titles come from `_meta.title`, so renaming a node in the editor gives it a stable handle.
+
+## Images in
+
+```kotlin
+val ref = comfy.uploadImage(File("cat.png").readBytes(), "cat.png")
+val w = workflow.withInput("10", "image", ref.filename)   // a LoadImage node
+```
+
+The server can rename the upload when a file with that name exists, so use the returned `ref.filename`. `uploadMask` uploads a mask for an image already on the server.
+
+## Events
+
+`events()` is a cold `Flow<ComfyEvent>`. Each collector opens its own socket and closes it when collection stops.
+
+```kotlin
+comfy.events().collect { e ->
+    when (e) {
+        is ComfyEvent.Executing -> println("running node ${e.node}")
+        is ComfyEvent.Preview -> showPreview(e.bytes, e.mimeType)
+        is ComfyEvent.ExecutionError -> println(e.exceptionMessage)
+        else -> {}
+    }
+}
+```
+
+The server sends prompt events to the socket whose client id queued the prompt. Prompts queued through the same `ComfyUiClient` (or one with the same `clientId`) show up there. Messages the library doesn't model yet arrive as `ComfyEvent.Unknown` with the raw data.
+
+## Other calls
+
+| Call | Endpoint |
+| --- | --- |
+| `queuePrompt(workflow)` | `POST /prompt` |
+| `queue()`, `deleteFromQueue(ids)`, `clearQueue()` | `/queue` |
+| `interrupt(promptId)` | `POST /interrupt` |
+| `history(maxItems)`, `history(promptId)`, `deleteHistory(ids)`, `clearHistory()` | `/history` |
+| `view(file)`, `download(file, out)`, `viewUrl(file)` | `GET /view` |
+| `uploadImage(...)`, `uploadMask(...)` | `/upload/image`, `/upload/mask` |
+| `objectInfo()`, `objectInfo(nodeClass)` | `/object_info` |
+| `systemStats()` | `/system_stats` |
+| `modelFolders()`, `models(folder)`, `embeddings()` | `/models`, `/embeddings` |
+| `free(unloadModels, freeMemory)` | `POST /free` |
+
+Responses that vary a lot between servers and custom nodes (`objectInfo`, history `raw`, node outputs) are returned as kotlinx.serialization `JsonObject`s instead of fixed classes.
+
+## Auth and proxies
+
+ComfyUI has no auth of its own. If yours sits behind a reverse proxy that needs a header, pass an `OkHttpClient` with an interceptor:
+
+```kotlin
+val http = OkHttpClient.Builder()
+    .addInterceptor { chain -> chain.proceed(chain.request().newBuilder().header("Authorization", "Bearer $token").build()) }
+    .build()
+val comfy = ComfyUiClient("https://example.com/comfy", http)
+```
+
+A path prefix in the base URL is kept for every call, including the websocket. OkHttp drops `Authorization` when a redirect goes to another host, but not other headers, so turn off redirects (`followRedirects(false)`) if you send something else.
+
+## Compatibility
+
+- JVM 11+ and Android. Kotlin 2.x.
+- Tested in CI against ComfyUI v0.50.0 running on CPU: upload, run, websocket events, download and a rejected prompt.
+
+## License
+
+Apache-2.0. ComfyUI is a trademark of Comfy Org.

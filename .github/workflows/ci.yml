@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test (JDK ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["17", "21"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          # 17 for the toolchain; the matrix JDK (listed last) runs Gradle.
+          java-version: |
+            17
+            ${{ matrix.java }}
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Build and test
+        run: ./gradlew build --stacktrace
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports-jdk-${{ matrix.java }}
+          path: "**/build/reports/"
+          retention-days: 7
+
+  integration:
+    name: Integration (ComfyUI v0.50.0, CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMFYUI_REF: v0.50.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Comfy-Org/ComfyUI
+          ref: ${{ env.COMFYUI_REF }}
+          path: comfyui
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install ComfyUI (CPU torch)
+        working-directory: comfyui
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: Start ComfyUI
+        working-directory: comfyui
+        run: |
+          nohup python main.py --cpu --listen 127.0.0.1 --port 8188 > ../comfyui.log 2>&1 &
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:8188/system_stats > /dev/null; then echo "up after ${i}s"; exit 0; fi
+            sleep 1
+          done
+          cat ../comfyui.log; exit 1
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Integration tests
+        env:
+          COMFYUI_URL: http://127.0.0.1:8188
+        run: ./gradlew :client:test --tests 'io.github.happyx94.noodlepot.IntegrationTest' --stacktrace
+
+      - name: Check the tests ran
+        run: |
+          f=client/build/test-results/test/TEST-io.github.happyx94.noodlepot.IntegrationTest.xml
+          grep -q 'skipped="0"' "$f" && grep -q 'failures="0"' "$f" || { cat "$f"; exit 1; }
+
+      - name: Server log
+        if: always()
+        run: tail -n 200 comfyui.log || true
