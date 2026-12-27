@@ -9,6 +9,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
@@ -19,8 +22,10 @@ import org.junit.jupiter.api.assertThrows
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.minutes
@@ -116,19 +121,8 @@ class IntegrationTest {
         assumeTrue(url.isNotBlank(), "COMFYUI_URL not set")
         val comfy = ComfyUiClient(url)
         val input = comfy.uploadImage(solidPng(0x336699), "noodlepot-cancel.png", overwrite = true)
-        // A slow first prompt keeps the others pending. It is interrupted at the end, so it never has to
-        // finish; ComfyUI checks for that between nodes, hence the chain of blurs. The random color keeps
-        // the cache from answering it instantly on a rerun.
-        val blocker = Workflow.parse(
-            """{"1":{"class_type":"EmptyImage","inputs":{"width":1024,"height":1024,"batch_size":4,"color":${Random.nextInt(1, 0xFFFFFF)}}},
-               "2":{"class_type":"ImageBlur","inputs":{"image":["1",0],"blur_radius":31,"sigma":10.0}},
-               "3":{"class_type":"ImageBlur","inputs":{"image":["2",0],"blur_radius":31,"sigma":10.0}},
-               "4":{"class_type":"ImageBlur","inputs":{"image":["3",0],"blur_radius":31,"sigma":10.0}},
-               "5":{"class_type":"ImageBlur","inputs":{"image":["4",0],"blur_radius":31,"sigma":10.0}},
-               "6":{"class_type":"ImageBlur","inputs":{"image":["5",0],"blur_radius":31,"sigma":10.0}},
-               "7":{"class_type":"ImageBlur","inputs":{"image":["6",0],"blur_radius":31,"sigma":10.0}},
-               "8":{"class_type":"PreviewImage","inputs":{"images":["7",0]}}}""",
-        )
+        // A slow first prompt keeps the others pending; it is interrupted at the end.
+        val blocker = blocker()
 
         withTimeout(3.minutes) {
             val blockerStarted = CompletableDeferred<Unit>()
@@ -164,6 +158,117 @@ class IntegrationTest {
             assertNull(comfy.history(victimId), "cancelled prompt ran anyway")
         }
     }
+
+    /** Cancelling a run while its prompt runs interrupts it on the server. */
+    @Test
+    fun cancelWhileRunningInterrupts(): Unit = runBlocking {
+        assumeTrue(url.isNotBlank(), "COMFYUI_URL not set")
+        val comfy = ComfyUiClient(url)
+        withTimeout(3.minutes) {
+            val started = CompletableDeferred<Unit>()
+            val id = UUID.randomUUID().toString()
+            val job = launch {
+                comfy.run(blocker(), promptId = id) { if (it is ComfyEvent.ExecutionStart) started.complete(Unit) }
+            }
+            started.await()
+            job.cancelAndJoin()
+            // ComfyUI acts on an interrupt between nodes, and one blur can outlast cleanup on a slow machine.
+            val gone = withTimeoutOrNull(20.seconds) {
+                while (comfy.queue().let { q -> (q.running + q.pending).any { it.promptId == id } }) delay(100)
+            }
+            assertNotNull(gone, "still queued after cancel: ${comfy.queue()}")
+            val h = withTimeoutOrNull(20.seconds) {
+                var e = comfy.history(id)
+                while (e == null || e.statusText == null) {
+                    delay(100)
+                    e = comfy.history(id)
+                }
+                e
+            }
+            assertNotNull(h, "no history for the interrupted prompt")
+            assertTrue(h!!.messages.any { it.event == "execution_interrupted" }, h.toString())
+        }
+    }
+
+    /**
+     * The queue request reaches the server only after the run was cancelled, as when the answer is lost. The
+     * gate below holds the real request until the call is cancelled, then sends a copy once cleanup's first
+     * pass has checked the queue, so it lands between the two passes. A one-pass cleanup leaves it queued. A
+     * blocker keeps it pending meanwhile.
+     */
+    @Test
+    fun promptLandingAfterTheFirstCleanupCheckIsRemoved(): Unit = runBlocking {
+        assumeTrue(url.isNotBlank(), "COMFYUI_URL not set")
+        val plain = OkHttpClient()
+        val gated = CompletableDeferred<Unit>()
+        val late = CompletableDeferred<Int>()
+        val held = AtomicReference<Request>()
+        val gate = Interceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            when {
+                req.method == "POST" && path.endsWith("/prompt") -> {
+                    held.set(req)
+                    gated.complete(Unit)
+                    while (!chain.call().isCanceled()) Thread.sleep(5)
+                    throw IOException("Canceled")
+                }
+                // The queue request never answered, so the first /queue check is cleanup's first pass.
+                req.method == "GET" && path.endsWith("/queue") && !late.isCompleted -> {
+                    val res = chain.proceed(req)
+                    late.complete(runCatching { plain.newCall(held.get()).execute().use { it.code } }.getOrDefault(-1))
+                    res
+                }
+                else -> chain.proceed(req)
+            }
+        }
+        val comfy = ComfyUiClient(url)
+        val gatedComfy = ComfyUiClient(url, OkHttpClient.Builder().addInterceptor(gate).build())
+        val input = comfy.uploadImage(solidPng(0x996633), "noodlepot-late.png", overwrite = true)
+
+        withTimeout(3.minutes) {
+            val blockerStarted = CompletableDeferred<Unit>()
+            val blockerId = UUID.randomUUID().toString()
+            val first = async {
+                runCatching {
+                    comfy.run(blocker(), promptId = blockerId) {
+                        if (it is ComfyEvent.ExecutionStart) blockerStarted.complete(Unit)
+                    }
+                }
+            }
+            blockerStarted.await()
+
+            val lateId = UUID.randomUUID().toString()
+            val job = launch { gatedComfy.run(invertWorkflow(input, "noodlepot_late"), promptId = lateId) }
+            gated.await()
+            job.cancelAndJoin()
+
+            assertEquals(200, late.await(), "the late queue request failed")
+            val q = comfy.queue()
+            assertTrue((q.running + q.pending).none { it.promptId == lateId }, "late prompt still queued: $q")
+            assertTrue(q.running.any { it.promptId == blockerId }, "cleanup stopped the blocker: $q")
+            comfy.interrupt(blockerId)
+            assertTrue(first.await().exceptionOrNull() is ExecutionInterruptedException)
+            delay(500)
+            assertNull(comfy.history(lateId), "late prompt ran anyway")
+        }
+    }
+
+    /**
+     * A slow prompt to keep others pending. Tests interrupt it, so it never has to finish; ComfyUI checks for
+     * that between nodes, hence the chain of blurs. The random color keeps the cache from answering it
+     * instantly on a rerun.
+     */
+    private fun blocker() = Workflow.parse(
+        """{"1":{"class_type":"EmptyImage","inputs":{"width":1024,"height":1024,"batch_size":4,"color":${Random.nextInt(1, 0xFFFFFF)}}},
+           "2":{"class_type":"ImageBlur","inputs":{"image":["1",0],"blur_radius":31,"sigma":10.0}},
+           "3":{"class_type":"ImageBlur","inputs":{"image":["2",0],"blur_radius":31,"sigma":10.0}},
+           "4":{"class_type":"ImageBlur","inputs":{"image":["3",0],"blur_radius":31,"sigma":10.0}},
+           "5":{"class_type":"ImageBlur","inputs":{"image":["4",0],"blur_radius":31,"sigma":10.0}},
+           "6":{"class_type":"ImageBlur","inputs":{"image":["5",0],"blur_radius":31,"sigma":10.0}},
+           "7":{"class_type":"ImageBlur","inputs":{"image":["6",0],"blur_radius":31,"sigma":10.0}},
+           "8":{"class_type":"PreviewImage","inputs":{"images":["7",0]}}}""",
+    )
 
     private data class Run(val index: Int, val color: Int, val result: HistoryEntry, val events: List<ComfyEvent>)
 

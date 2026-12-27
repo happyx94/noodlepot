@@ -6,7 +6,9 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
@@ -39,6 +41,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration
@@ -311,7 +314,19 @@ public class ComfyUiClient @JvmOverloads constructor(
      * socket, so a silent socket can't stall it. Wrap the call in `withTimeout` to bound the wait.
      *
      * If the call ends early (cancelled, `onEvent` threw, network error) the prompt is removed from the
-     * queue or interrupted on the server, best effort.
+     * queue, or interrupted if it's the one running, best effort. That cleanup can delay the return by a few
+     * seconds, at most about 10s if the server stops answering. On ComfyUI 0.3.57 and newer the interrupt is
+     * resent while the prompt is still listed as running, since one sent the moment it starts can be dropped.
+     * Older servers stop whatever runs on `/interrupt`, so they get a single interrupt, and only when this
+     * prompt is the one running. On those, an interrupt sent the moment the prompt starts can still be dropped,
+     * and if the prompt finishes between the check and the interrupt, the next job is stopped instead.
+     *
+     * If the queue request failed or was cancelled before its reply came back, the server may still have the
+     * prompt. Cleanup then checks for it at about 0.3s and again at about 0.6s or later, removing or
+     * interrupting it each time. A 4xx answer means the server (or a proxy in front of it) turned the request
+     * away, so cleanup makes one quick pass instead. A prompt that shows up in the queue after the last check
+     * (a request stuck in a slow proxy, say) can still run; check [queue] or [history] with the prompt id if
+     * that matters.
      *
      * @param promptId id for the prompt; a new lowercase UUID by default.
      * @param onEvent called for websocket events that belong to this prompt, plus queue status and progress
@@ -336,30 +351,118 @@ public class ComfyUiClient @JvmOverloads constructor(
         val connected = withTimeoutOrNull(CONNECT_TIMEOUT) { awaitRegistered(socket, early) } ?: false
         if (!connected) socket.cancel()
 
+        var queueUnsure = false
         try {
-            queuePrompt(workflow, promptId, front, extraData, null, socketClientId)
-            for (e in early) onEvent(e)
+            try {
+                queuePrompt(workflow, promptId, front, extraData, null, socketClientId)
+            } catch (e: Throwable) {
+                // The request may have reached the server even though we didn't get the answer. A 4xx is an
+                // answer: the request was turned away, so there is nothing still on its way.
+                // 408 is the exception: a proxy can send it after part of the request got through.
+                queueUnsure = !(e is ComfyUiException && e.statusCode in 400..499 && e.statusCode != 408)
+                throw e
+            }
+            for (e in early) {
+                currentCoroutineContext().ensureActive()
+                onEvent(e)
+            }
             if (connected) followSocket(socket, promptId, pollInterval, onEvent)
             socket.cancel()
             awaitHistory(promptId, pollInterval)
         } catch (e: Throwable) {
             val finished = e is ExecutionFailedException || e is ExecutionInterruptedException ||
                 e is PromptRejectedException || e is PromptLostException
-            if (!finished) {
-                withContext(NonCancellable) {
-                    withTimeoutOrNull(CLEANUP_TIMEOUT) {
-                        try {
-                            deleteFromQueue(listOf(promptId))
-                            interrupt(promptId)
-                        } catch (_: IOException) {
-                            // Best effort; the server may be gone.
-                        }
-                    }
-                }
-            }
+            if (!finished) withContext(NonCancellable) { cleanUp(promptId, queueUnsure) }
             throw e
         }
     }
+
+    /** Cleanup timings; tests shorten them. */
+    @Volatile
+    internal var timings: CleanupTimings = CleanupTimings()
+
+    // 0 = not known yet, 1 = /interrupt honors prompt_id, 2 = it doesn't, or the server has no version to tell
+    // (no /system_stats, or no comfyui_version in it). A network error leaves it unknown, to ask again next time.
+    private val targeted = AtomicInteger(0)
+
+    /**
+     * Takes the prompt off the queue, and interrupts it only if it's the one running. Older servers ignore
+     * prompt_id on /interrupt and stop whatever runs, so a blind interrupt could hit someone else's job. When the
+     * queue request may still be landing on the server, it waits a moment first and checks once more afterwards.
+     * All of it stops after [CleanupTimings.budget], so a server that stops answering can't hold up the return.
+     */
+    private suspend fun cleanUp(id: String, queueUnsure: Boolean) {
+        val t = timings
+        withTimeoutOrNull(t.budget) {
+            repeat(if (queueUnsure) 2 else 1) {
+                if (queueUnsure) delay(t.settle)
+                bestEffort { deleteFromQueue(listOf(id)) }
+                val running = bestEffort { queue().running.any { it.promptId == id } } ?: false
+                if (running) {
+                    if (targetedInterrupt()) interruptUntilStopped(id) else bestEffort { interrupt(id) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Interrupts the prompt and resends the interrupt while `/queue` still lists it as running, for up to
+     * [CleanupTimings.call] in total. ComfyUI lists a prompt as running a moment before its executor picks it
+     * up, and an interrupt that lands in that gap is dropped. Only for servers that honor prompt_id.
+     */
+    private suspend fun interruptUntilStopped(id: String) {
+        val t = timings
+        withTimeoutOrNull(t.call) {
+            while (true) {
+                try {
+                    interrupt(id)
+                } catch (_: IOException) {
+                    // Try again after the pause if it's still running.
+                }
+                delay(t.interruptRetry)
+                val q = try {
+                    queue()
+                } catch (_: IOException) {
+                    break
+                }
+                if (q.running.none { it.promptId == id }) break
+            }
+        }
+    }
+
+    /**
+     * Whether the server honors prompt_id on /interrupt, from its version in /system_stats. An unknown or
+     * unreadable version counts as no. An answer, or a 4xx for /system_stats itself, is remembered.
+     */
+    private suspend fun targetedInterrupt(): Boolean {
+        when (targeted.get()) {
+            1 -> return true
+            2 -> return false
+        }
+        val stats = withTimeoutOrNull(timings.call) {
+            try {
+                systemStats()
+            } catch (e: ComfyUiException) {
+                if (e.statusCode in 400..499) targeted.set(2)
+                null
+            } catch (_: IOException) {
+                null
+            }
+        } ?: return false
+        val yes = versionAtLeast(stats.comfyuiVersion, TARGETED_MIN_VERSION)
+        targeted.set(if (yes) 1 else 2)
+        return yes
+    }
+
+    /** Runs one cleanup call with its own time limit. Null if it failed or timed out. */
+    private suspend fun <T : Any> bestEffort(block: suspend () -> T): T? =
+        withTimeoutOrNull(timings.call) {
+            try {
+                block()
+            } catch (_: IOException) {
+                null
+            }
+        }
 
     /**
      * Waits for the server's first message. The server registers the socket under its client id before
@@ -397,6 +500,8 @@ public class ComfyUiClient @JvmOverloads constructor(
             val pid = e.promptId
             if (pid != null && pid != id) continue
             if (e is ComfyEvent.Connected) continue
+            // An event already buffered when the call was cancelled doesn't reach onEvent.
+            currentCoroutineContext().ensureActive()
             onEvent(e)
             when (e) {
                 is ComfyEvent.ExecutionSuccess -> return
@@ -496,7 +601,7 @@ public class ComfyUiClient @JvmOverloads constructor(
     private companion object {
         val JSON = "application/json".toMediaType()
         val CONNECT_TIMEOUT = 10.seconds
-        val CLEANUP_TIMEOUT = 5.seconds
+        val TARGETED_MIN_VERSION = intArrayOf(0, 3, 57)
         val SOCKET_HISTORY_CHECK = 10.seconds
         const val MAX_ERROR_BODY = 4000
 
@@ -551,4 +656,31 @@ internal suspend fun Call.await(): Response = suspendCancellableCoroutine { cont
             cont.resume(response) { _, value, _ -> value.close() }
         }
     })
+}
+
+/**
+ * How long [ComfyUiClient.run] spends cleaning up after it ends early: [call] per request, [budget] in total,
+ * [settle] before each check when the queue request may still be landing, [interruptRetry] between resent
+ * interrupts.
+ */
+internal data class CleanupTimings(
+    val call: Duration = 5.seconds,
+    val budget: Duration = 10.seconds,
+    val settle: Duration = 300.milliseconds,
+    val interruptRetry: Duration = 500.milliseconds,
+)
+
+/** Compares a "major.minor.patch" version, with an optional leading v and trailing suffix such as `-rc1`. */
+@JvmSynthetic
+internal fun versionAtLeast(version: String?, min: IntArray): Boolean {
+    val parts = version?.trim()?.removePrefix("v")?.split(".", limit = 3) ?: return false
+    if (parts.size < 2) return false
+    val got = IntArray(3)
+    for ((i, p) in parts.withIndex()) {
+        val digits = p.takeWhile { it in '0'..'9' }
+        if (digits.isEmpty()) return false
+        got[i] = digits.toIntOrNull() ?: return false
+    }
+    for (i in 0 until 3) if (got[i] != min[i]) return got[i] > min[i]
+    return true
 }
