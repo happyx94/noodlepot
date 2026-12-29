@@ -95,6 +95,14 @@ OkHttp's default read timeout is 10 seconds. `/object_info` on a server with man
 - JVM 11+ and Android. Built with Kotlin 2.4, so Kotlin callers need 2.3 or newer.
 - Tested in CI against ComfyUI v0.50.0 running on CPU: upload, run, websocket events, download and a rejected prompt.
 
+## Other languages
+
+| Language | Library |
+| --- | --- |
+| Go | [noodlewok](https://github.com/happyx94/noodlewok) |
+| Swift | [noodleladle](https://github.com/happyx94/noodleladle) |
+| Rust | [noodlebowl](https://github.com/happyx94/noodlebowl) |
+
 ## License
 
 Apache-2.0. ComfyUI is a trademark of Comfy Org.
