@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Call
@@ -33,6 +34,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -114,7 +116,7 @@ public class ComfyUiClient @JvmOverloads constructor(
                 put("partial_execution_targets", JsonArray(partialExecutionTargets.map { JsonPrimitive(it) }))
             }
         }
-        val res = exchange(post(listOf("prompt"), body)) { code, text -> promptError(code, text) }
+        val res = exchange(postApi(listOf("prompt"), body)) { code, text -> promptError(code, text) }
         val o = parse(res).obj() ?: throw IOException("unexpected /prompt response")
         val id = o["prompt_id"].str() ?: throw IOException("/prompt response has no prompt_id")
         return QueuedPrompt(id, o["number"].double() ?: 0.0, o["node_errors"].obj() ?: EMPTY_OBJECT)
@@ -122,18 +124,18 @@ public class ComfyUiClient @JvmOverloads constructor(
 
     /** Running and pending items. */
     public suspend fun queue(): QueueState {
-        val o = parse(exchange(get(listOf("queue")))).obj() ?: EMPTY_OBJECT
+        val o = parse(exchange(getApi(listOf("queue")))).obj() ?: EMPTY_OBJECT
         return QueueState(QueueItem.from(o["queue_running"].arr()), QueueItem.from(o["queue_pending"].arr()))
     }
 
     /** Remove pending prompts from the queue. Running prompts are not touched; see [interrupt]. */
     public suspend fun deleteFromQueue(promptIds: List<String>) {
-        exchange(post(listOf("queue"), buildJsonObject { put("delete", JsonArray(promptIds.map { JsonPrimitive(it) })) }))
+        exchange(postApi(listOf("queue"), buildJsonObject { put("delete", JsonArray(promptIds.map { JsonPrimitive(it) })) }))
     }
 
     /** Remove every pending prompt. */
     public suspend fun clearQueue() {
-        exchange(post(listOf("queue"), buildJsonObject { put("clear", true) }))
+        exchange(postApi(listOf("queue"), buildJsonObject { put("clear", true) }))
     }
 
     /**
@@ -141,45 +143,145 @@ public class ComfyUiClient @JvmOverloads constructor(
      * (supported by recent servers; older ones stop whatever runs).
      */
     public suspend fun interrupt(promptId: String? = null) {
-        exchange(post(listOf("interrupt"), buildJsonObject { if (promptId != null) put("prompt_id", promptId) }))
+        exchange(postApi(listOf("interrupt"), buildJsonObject { if (promptId != null) put("prompt_id", promptId) }))
+    }
+
+    /**
+     * Stop a prompt whether it's waiting in the queue or running, on any server version. Returns whether there was
+     * anything to cancel right then: a finished or unknown id gives false, not an error.
+     *
+     * On ComfyUI 0.26.0 and newer it uses `POST /api/jobs/{id}/cancel`, which the server checks and acts on in one
+     * step, so it can't stop another prompt that started in the meantime. On older servers it takes the prompt off
+     * the queue and, if [queue] lists it as running, interrupts it by id. Servers older than 0.3.57 ignore the id on
+     * `/interrupt` and stop whatever runs, so there is a small window where a prompt that just started could be hit.
+     * A 404 or 405 from the jobs cancel call for a lowercase UUID prompt id switches this client to the older calls
+     * for good.
+     *
+     * On servers that check the id (0.26.0 and newer, or 0.3.57 and newer on the older calls), a running prompt is
+     * waited on: this returns once the server no longer lists it as running, resending the cancel meanwhile, since
+     * ComfyUI lists a prompt as running a moment before it can be interrupted. That wait is capped at about 5s. A
+     * node that doesn't check for interrupts keeps the prompt running, so the call then takes the full 5s. Older
+     * servers get a single interrupt and no wait.
+     *
+     * True means the server took the cancel; the prompt's history shows it as interrupted when it was already
+     * running. An exception doesn't mean nothing was cancelled: a later step may have failed after an earlier one
+     * went through.
+     */
+    public suspend fun cancelPrompt(promptId: String): Boolean {
+        require(promptId.isNotEmpty()) { "empty prompt id" }
+        if (jobsCancel.get() != CANCEL_LEGACY) {
+            try {
+                val ok = cancelJob(promptId)
+                jobsCancel.set(CANCEL_JOBS)
+                if (ok) stopRunning(promptId) { cancelJob(promptId) }
+                return ok
+            } catch (e: ComfyUiException) {
+                if (!jobsUnsupported(e)) throw e
+                // Only a UUID is sure to fit the route; any other id (ComfyUI takes any prompt id) can miss it on a
+                // server that has the call.
+                if (isJobId(promptId)) jobsCancel.set(CANCEL_LEGACY)
+            }
+        }
+        return cancelOld(promptId)
+    }
+
+    /** [cancelPrompt] for servers without the jobs cancel call. */
+    private suspend fun cancelOld(id: String): Boolean {
+        var q = queue()
+        val pending = q.pending.any { it.promptId == id }
+        var running = q.running.any { it.promptId == id }
+        if (pending) {
+            deleteFromQueue(listOf(id))
+            // It may have started between the snapshot and the delete.
+            q = queue()
+            running = q.running.any { it.promptId == id }
+        }
+        if (!running) return pending
+        interrupt(id)
+        // Resending only makes sense where the server checks the id; elsewhere a resend could hit the next prompt.
+        if (targetedInterrupt()) stopRunning(id) { interrupt(id) }
+        return true
+    }
+
+    /** `POST /api/jobs/{id}/cancel` (ComfyUI 0.26.0+): whether the prompt was running or pending. */
+    private suspend fun cancelJob(id: String): Boolean {
+        val req = Request.Builder().url(url(listOf("api", "jobs", id, "cancel"))).post("{}".toRequestBody(JSON)).build()
+        val o = parse(exchangeExact(req) { c, t -> httpError(c, t) }).obj()
+        val v = o?.get("cancelled") ?: throw IOException("/api/jobs/$id/cancel response has no cancelled field")
+        return (v as? JsonPrimitive)?.booleanOrNull
+            ?: throw IOException("/api/jobs/$id/cancel response has a cancelled field that isn't true or false")
+    }
+
+    /**
+     * Waits while [queue] lists the prompt as running, calling [again] every [CleanupTimings.interruptRetry], for
+     * up to [CleanupTimings.call]. Errors end the wait quietly; the cancel itself already went out. [again] must
+     * only act on this prompt.
+     */
+    private suspend fun stopRunning(id: String, again: suspend () -> Unit) {
+        val t = timings
+        withTimeoutOrNull(t.call) {
+            if (!stillRunning(id)) return@withTimeoutOrNull
+            while (true) {
+                delay(t.interruptRetry)
+                if (!stillRunning(id)) return@withTimeoutOrNull
+                try {
+                    again()
+                } catch (_: IOException) {
+                    // Checked again after the pause.
+                }
+            }
+        }
+    }
+
+    private suspend fun stillRunning(id: String): Boolean = try {
+        queue().running.any { it.promptId == id }
+    } catch (_: IOException) {
+        false
     }
 
     // ---- history and outputs ----
 
     /** Recent history, oldest first as the server lists it. [offset] skips that many of the newest entries. */
     public suspend fun history(maxItems: Int? = null, offset: Int? = null): List<HistoryEntry> {
-        val q = get(listOf("history"), "max_items" to maxItems?.toString(), "offset" to offset?.toString())
+        val q = getApi(listOf("history"), "max_items" to maxItems?.toString(), "offset" to offset?.toString())
         val o = parse(exchange(q)).obj() ?: EMPTY_OBJECT
         return HistoryEntry.from(o)
     }
 
     /** History for one prompt, or null if the server has none (still queued, running, or unknown). */
     public suspend fun history(promptId: String): HistoryEntry? {
-        val o = parse(exchange(get(listOf("history", promptId)))).obj() ?: return null
+        val o = parse(exchange(getApi(listOf("history", promptId)))).obj() ?: return null
         return HistoryEntry.from(o).firstOrNull { it.promptId == promptId }
     }
 
     public suspend fun deleteHistory(promptIds: List<String>) {
-        exchange(post(listOf("history"), buildJsonObject { put("delete", JsonArray(promptIds.map { JsonPrimitive(it) })) }))
+        exchange(postApi(listOf("history"), buildJsonObject { put("delete", JsonArray(promptIds.map { JsonPrimitive(it) })) }))
     }
 
     public suspend fun clearHistory() {
-        exchange(post(listOf("history"), buildJsonObject { put("clear", true) }))
+        exchange(postApi(listOf("history"), buildJsonObject { put("clear", true) }))
     }
 
     /** Download a file into memory. Use [download] for large files such as videos. */
     public suspend fun view(file: FileRef): ByteArray =
-        withContext(Dispatchers.IO) { send(get(viewUrl(file))).use { it.body.bytes() } }
+        withContext(Dispatchers.IO) { send(viewRequest(file)).use { it.body.bytes() } }
 
     /** Stream a file to [out] and return the number of bytes written. [out] is not closed. */
     public suspend fun download(file: FileRef, out: OutputStream): Long =
         withContext(Dispatchers.IO) {
-            send(get(viewUrl(file))).use { r -> runInterruptible { r.body.byteStream().copyTo(out) } }
+            send(viewRequest(file)).use { r -> runInterruptible { r.body.byteStream().copyTo(out) } }
         }
 
-    /** The `/view` URL for a file, for handing to an image loader. */
-    public fun viewUrl(file: FileRef): HttpUrl =
-        url(listOf("view"), "filename" to file.filename, "subfolder" to file.subfolder, "type" to file.type)
+    /**
+     * The `/api/view` URL for a file, for handing to an image loader. Once this client has found a server that only
+     * answers the old unprefixed paths, it's the `/view` URL instead.
+     */
+    public fun viewUrl(file: FileRef): HttpUrl = viewUrl(file, routes.get() == ROUTES_LEGACY)
+
+    private fun viewUrl(file: FileRef, legacy: Boolean): HttpUrl =
+        apiUrl(listOf("view"), legacy, "filename" to file.filename, "subfolder" to file.subfolder, "type" to file.type)
+
+    private fun viewRequest(file: FileRef): (Boolean) -> Request = { legacy -> get(viewUrl(file, legacy)) }
 
     // ---- uploads ----
 
@@ -200,7 +302,7 @@ public class ComfyUiClient @JvmOverloads constructor(
             .addFormDataPart("subfolder", subfolder)
             .addFormDataPart("overwrite", overwrite.toString())
             .build()
-        return uploaded(exchange(Request.Builder().url(url(listOf("upload", "image"))).post(body).build()))
+        return uploaded(exchange({ legacy -> Request.Builder().url(apiUrl(listOf("upload", "image"), legacy)).post(body).build() }))
     }
 
     /** Upload a mask and apply it to the alpha channel of [original], an image already on the server. */
@@ -224,31 +326,31 @@ public class ComfyUiClient @JvmOverloads constructor(
             .addFormDataPart("subfolder", subfolder)
             .addFormDataPart("overwrite", overwrite.toString())
             .build()
-        return uploaded(exchange(Request.Builder().url(url(listOf("upload", "mask"))).post(body).build()))
+        return uploaded(exchange({ legacy -> Request.Builder().url(apiUrl(listOf("upload", "mask"), legacy)).post(body).build() }))
     }
 
     // ---- server info ----
 
     /** Every node class the server knows, with inputs and outputs. Large on servers with many custom nodes. */
-    public suspend fun objectInfo(): JsonObject = parse(exchange(get(listOf("object_info")))).obj() ?: EMPTY_OBJECT
+    public suspend fun objectInfo(): JsonObject = parse(exchange(getApi(listOf("object_info")))).obj() ?: EMPTY_OBJECT
 
     /** One node class, or null if the server doesn't have it. */
     public suspend fun objectInfo(nodeClass: String): JsonObject? =
-        parse(exchange(get(listOf("object_info", nodeClass)))).obj()?.get(nodeClass).obj()
+        parse(exchange(getApi(listOf("object_info", nodeClass)))).obj()?.get(nodeClass).obj()
 
-    public suspend fun systemStats(): SystemStats = SystemStats(parse(exchange(get(listOf("system_stats")))).obj() ?: EMPTY_OBJECT)
+    public suspend fun systemStats(): SystemStats = SystemStats(parse(exchange(getApi(listOf("system_stats")))).obj() ?: EMPTY_OBJECT)
 
     /** Model folder names, such as `checkpoints` and `loras`. */
-    public suspend fun modelFolders(): List<String> = parse(exchange(get(listOf("models")))).strings()
+    public suspend fun modelFolders(): List<String> = parse(exchange(getApi(listOf("models")))).strings()
 
     /** Model file names in one folder. */
-    public suspend fun models(folder: String): List<String> = parse(exchange(get(listOf("models", folder)))).strings()
+    public suspend fun models(folder: String): List<String> = parse(exchange(getApi(listOf("models", folder)))).strings()
 
-    public suspend fun embeddings(): List<String> = parse(exchange(get(listOf("embeddings")))).strings()
+    public suspend fun embeddings(): List<String> = parse(exchange(getApi(listOf("embeddings")))).strings()
 
     /** Ask the server to unload models and/or free cached memory once it's idle. */
     public suspend fun free(unloadModels: Boolean = true, freeMemory: Boolean = true) {
-        exchange(post(listOf("free"), buildJsonObject {
+        exchange(postApi(listOf("free"), buildJsonObject {
             put("unload_models", unloadModels)
             put("free_memory", freeMemory)
         }))
@@ -314,9 +416,11 @@ public class ComfyUiClient @JvmOverloads constructor(
      * socket, so a silent socket can't stall it. Wrap the call in `withTimeout` to bound the wait.
      *
      * If the call ends early (cancelled, `onEvent` threw, network error) the prompt is removed from the
-     * queue, or interrupted if it's the one running, best effort. That cleanup can delay the return by a few
-     * seconds, at most about 10s if the server stops answering. On ComfyUI 0.3.57 and newer the interrupt is
-     * resent while the prompt is still listed as running, since one sent the moment it starts can be dropped.
+     * queue, or interrupted if it's the one running, best effort. On ComfyUI 0.26.0 and newer that's one
+     * `POST /api/jobs/{id}/cancel`, resent while the prompt is still listed as running; older servers get the
+     * calls below. That cleanup can delay the return by a few seconds, at most about 10s if the server stops
+     * answering. On ComfyUI 0.3.57 and newer the interrupt is resent while the prompt is still listed as running,
+     * since one sent the moment it starts can be dropped.
      * Older servers stop whatever runs on `/interrupt`, so they get a single interrupt, and only when this
      * prompt is the one running. On those, an interrupt sent the moment the prompt starts can still be dropped,
      * and if the prompt finishes between the check and the interrupt, the next job is stopped instead.
@@ -385,9 +489,19 @@ public class ComfyUiClient @JvmOverloads constructor(
     // (no /system_stats, or no comfyui_version in it). A network error leaves it unknown, to ask again next time.
     private val targeted = AtomicInteger(0)
 
+    // Whether the server has POST /api/jobs/{id}/cancel: CANCEL_UNKNOWN, CANCEL_JOBS or CANCEL_LEGACY.
+    private val jobsCancel = AtomicInteger(CANCEL_UNKNOWN)
+
+    /** For tests: use the older cancel calls, as on a server without the jobs API. */
+    internal fun useOldCancelCalls() = jobsCancel.set(CANCEL_LEGACY)
+
+    /** For tests: whether the jobs cancel call has worked on this server. */
+    internal val usesJobsCancel: Boolean get() = jobsCancel.get() == CANCEL_JOBS
+
     /**
-     * Takes the prompt off the queue, and interrupts it only if it's the one running. Older servers ignore
-     * prompt_id on /interrupt and stop whatever runs, so a blind interrupt could hit someone else's job. When the
+     * Uses the jobs cancel call where the server has it. Otherwise takes the prompt off the queue, and interrupts it
+     * only if it's the one running. Older servers ignore prompt_id on /interrupt and stop whatever runs, so a
+     * blind interrupt could hit someone else's job. When the
      * queue request may still be landing on the server, it waits a moment first and checks once more afterwards.
      * All of it stops after [CleanupTimings.budget], so a server that stops answering can't hold up the return.
      */
@@ -396,6 +510,24 @@ public class ComfyUiClient @JvmOverloads constructor(
         withTimeoutOrNull(t.budget) {
             repeat(if (queueUnsure) 2 else 1) {
                 if (queueUnsure) delay(t.settle)
+                if (jobsCancel.get() != CANCEL_LEGACY) {
+                    val ok = withTimeoutOrNull(t.call) {
+                        try {
+                            cancelJob(id)
+                        } catch (e: ComfyUiException) {
+                            if (jobsUnsupported(e) && isJobId(id)) jobsCancel.set(CANCEL_LEGACY)
+                            null
+                        } catch (_: IOException) {
+                            null
+                        }
+                    }
+                    if (ok != null) {
+                        jobsCancel.set(CANCEL_JOBS)
+                        if (ok) stopRunning(id) { cancelJob(id) }
+                        return@repeat
+                    }
+                    // Otherwise (a timeout, a 5xx from a proxy, an older server) the older calls for this round.
+                }
                 bestEffort { deleteFromQueue(listOf(id)) }
                 val running = bestEffort { queue().running.any { it.promptId == id } } ?: false
                 if (running) {
@@ -560,32 +692,129 @@ public class ComfyUiClient @JvmOverloads constructor(
         return b.build()
     }
 
-    private fun get(segments: List<String>, vararg query: Pair<String, String?>): Request = get(url(segments, *query))
+    /**
+     * URL of a core route. ComfyUI has served every route under `/api` since before its first tagged release
+     * (v0.0.1, August 2024), and v0.50.0 deprecates the unprefixed copies, so the prefix is used unless the server
+     * turned out to only know the old paths.
+     */
+    private fun apiUrl(segments: List<String>, legacy: Boolean, vararg query: Pair<String, String?>): HttpUrl =
+        url(if (legacy) segments else listOf("api") + segments, *query)
+
+    private fun getApi(segments: List<String>, vararg query: Pair<String, String?>): (Boolean) -> Request =
+        { legacy -> get(apiUrl(segments, legacy, *query)) }
 
     private fun get(url: HttpUrl): Request = Request.Builder().url(url).get().build()
 
-    private fun post(segments: List<String>, json: JsonElement): Request =
-        Request.Builder().url(url(segments)).post(json.toString().toRequestBody(JSON)).build()
+    private fun postApi(segments: List<String>, json: JsonElement): (Boolean) -> Request {
+        val text = json.toString()
+        return { legacy -> Request.Builder().url(apiUrl(segments, legacy)).post(text.toRequestBody(JSON)).build() }
+    }
 
-    /** Run a call and return the body text; non-2xx responses throw. */
+    // ROUTES_UNKNOWN until a core call answers; ROUTES_API when the server answers under /api (every tagged ComfyUI
+    // release does); ROUTES_LEGACY when only the old unprefixed paths work (servers from before mid 2024, or a
+    // proxy that only forwards those).
+    private val routes = AtomicInteger(ROUTES_UNKNOWN)
+
+    /** Run a core-route call and return the body text; non-2xx responses throw. */
     private suspend fun exchange(
-        request: Request,
+        build: (legacy: Boolean) -> Request,
         onError: (Int, String) -> ComfyUiException = { c, t -> httpError(c, t) },
     ): String = withContext(Dispatchers.IO) {
-        httpClient.newCall(request).await().use { r ->
+        callApi(build).use { r ->
             val text = r.body.string()
             if (!r.isSuccessful) throw onError(r.code, text)
             text
         }
     }
 
-    private suspend fun send(request: Request): Response {
-        val r = httpClient.newCall(request).await()
+    /** Calls exactly [request], for routes that only exist under `/api` (the jobs API). */
+    private suspend fun exchangeExact(request: Request, onError: (Int, String) -> ComfyUiException): String =
+        withContext(Dispatchers.IO) {
+            httpClient.newCall(request).await().use { r ->
+                val text = r.body.string()
+                if (!r.isSuccessful) throw onError(r.code, text)
+                text
+            }
+        }
+
+    /** Call on [Dispatchers.IO]. */
+    private suspend fun send(build: (legacy: Boolean) -> Request): Response {
+        // Callers are already on Dispatchers.IO. A withContext here could drop the response unclosed if the call is
+        // cancelled right as it returns.
+        val r = callApi(build)
         if (!r.isSuccessful) {
             val text = r.use { it.body.string() }
             throw httpError(r.code, text)
         }
         return r
+    }
+
+    /**
+     * Runs a call to a core route; [build] makes it for the old unprefixed paths when its argument is true. A 404
+     * from an `/api` path, while the client doesn't know yet which paths the server uses, makes it check with
+     * `/system_stats`. On a server that only answers the old paths the request is sent again without the prefix,
+     * and the answer is kept for later calls. Call on [Dispatchers.IO].
+     */
+    private suspend fun callApi(build: (legacy: Boolean) -> Request): Response {
+        val legacy = routes.get() == ROUTES_LEGACY
+        val r = httpClient.newCall(build(legacy)).await()
+        if (legacy) return r
+        if (r.isSuccessful) {
+            routes.compareAndSet(ROUTES_UNKNOWN, ROUTES_API)
+            return r
+        }
+        if (r.code != 404 || routes.get() == ROUTES_API) return r
+        // Finish with this response before asking anything else, so a client limited to one connection per host
+        // doesn't wait on itself.
+        val buffered = r.use { res ->
+            val bytes = try {
+                res.body.source().let { src ->
+                    src.request(MAX_PROBE_BODY)
+                    src.buffer.readByteArray(minOf(src.buffer.size, MAX_PROBE_BODY))
+                }
+            } catch (_: IOException) {
+                ByteArray(0)
+            }
+            res.newBuilder().body(bytes.toResponseBody(res.body.contentType())).build()
+        }
+        // Another call may have found an old server while this one was out.
+        if (routes.get() != ROUTES_LEGACY && !legacyOnly()) return buffered
+        return httpClient.newCall(build(true)).await()
+    }
+
+    /**
+     * Whether the server answers `/system_stats` but not `/api/system_stats`. A clear answer either way is kept;
+     * anything else (a network error, a 401 from a proxy, a 200 that isn't the stats object) leaves the question
+     * open for the next 404.
+     */
+    private suspend fun legacyOnly(): Boolean {
+        suspend fun probe(legacy: Boolean): Int = try {
+            httpClient.newCall(get(apiUrl(listOf("system_stats"), legacy))).await().use { r ->
+                if (r.isSuccessful) {
+                    val ok = try {
+                        Json.parseToJsonElement(r.body.string()) is JsonObject
+                    } catch (_: IllegalArgumentException) {
+                        false
+                    }
+                    if (ok) r.code else 0 // a 200 that isn't the stats object, such as a proxy login page
+                } else {
+                    r.code
+                }
+            }
+        } catch (_: IOException) {
+            0
+        }
+        val api = probe(false)
+        if (api in 200..299) {
+            routes.compareAndSet(ROUTES_UNKNOWN, ROUTES_API)
+            return false
+        }
+        if (api != 404) return false
+        if (probe(true) in 200..299) {
+            routes.compareAndSet(ROUTES_UNKNOWN, ROUTES_LEGACY)
+            return routes.get() == ROUTES_LEGACY
+        }
+        return false
     }
 
     private fun parse(text: String): JsonElement? =
@@ -599,6 +828,13 @@ public class ComfyUiClient @JvmOverloads constructor(
         FileRef.from(parse(text).obj()) ?: throw IOException("unexpected upload response")
 
     private companion object {
+        const val ROUTES_UNKNOWN = 0
+        const val ROUTES_API = 1
+        const val ROUTES_LEGACY = 2
+        const val CANCEL_UNKNOWN = 0
+        const val CANCEL_JOBS = 1
+        const val CANCEL_LEGACY = 2
+        const val MAX_PROBE_BODY = 64L * 1024
         val JSON = "application/json".toMediaType()
         val CONNECT_TIMEOUT = 10.seconds
         val TARGETED_MIN_VERSION = intArrayOf(0, 3, 57)
@@ -635,6 +871,9 @@ public class ComfyUiClient @JvmOverloads constructor(
             )
         }
 
+        /** Answers from servers without the jobs routes: 405 when the path matches another route, 404 otherwise. */
+        fun jobsUnsupported(e: ComfyUiException) = e.statusCode == 404 || e.statusCode == 405
+
         fun mimeFor(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
@@ -669,6 +908,16 @@ internal data class CleanupTimings(
     val settle: Duration = 300.milliseconds,
     val interruptRetry: Duration = 500.milliseconds,
 )
+
+/** Matches what ComfyUI's job id check accepts: a UUID in canonical lowercase hyphenated form. */
+internal fun isJobId(s: String): Boolean {
+    if (s.length != 36) return false
+    for ((i, ch) in s.withIndex()) {
+        val ok = if (i == 8 || i == 13 || i == 18 || i == 23) ch == '-' else ch in '0'..'9' || ch in 'a'..'f'
+        if (!ok) return false
+    }
+    return true
+}
 
 /** Compares a "major.minor.patch" version, with an optional leading v and trailing suffix such as `-rc1`. */
 @JvmSynthetic

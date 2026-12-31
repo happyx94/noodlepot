@@ -67,7 +67,7 @@ class ComfyUiClientTest {
         assertEquals(7.0, q.number)
         val req = server.takeRequest()
         assertEquals("POST", req.method)
-        assertEquals("/prompt", req.url.encodedPath)
+        assertEquals("/api/prompt", req.url.encodedPath)
         val body = Json.parseToJsonElement(req.text()).jsonObject
         assertEquals("c1", body["client_id"]!!.jsonPrimitive.content)
         assertEquals(workflow.toJson(), body["prompt"])
@@ -104,7 +104,7 @@ class ComfyUiClientTest {
         val q = client("/comfy/").queue()
         assertEquals(listOf("a"), q.running.map { it.promptId })
         assertEquals(listOf("b", "c"), q.pending.map { it.promptId })
-        assertEquals("/comfy/queue", server.takeRequest().url.encodedPath)
+        assertEquals("/comfy/api/queue", server.takeRequest().url.encodedPath)
     }
 
     @Test
@@ -121,7 +121,7 @@ class ComfyUiClientTest {
         assertEquals(listOf(FileRef("a_00001_.png", "x"), FileRef("v.mp4", "")), h.files().map { it.file })
         assertEquals(listOf("9"), h.files("images").map { it.nodeId })
         assertEquals("execution_start", h.messages.single().event)
-        assertEquals("/history/p1", server.takeRequest().url.encodedPath)
+        assertEquals("/api/history/p1", server.takeRequest().url.encodedPath)
     }
 
     @Test
@@ -142,7 +142,7 @@ class ComfyUiClientTest {
         assertEquals(png.size.toLong(), c.download(ref, out))
         assertArrayEquals(png, out.toByteArray())
         val url = server.takeRequest().url
-        assertEquals("/view", url.encodedPath)
+        assertEquals("/api/view", url.encodedPath)
         assertEquals("a b.png", url.queryParameter("filename"))
         assertEquals("sub/dir", url.queryParameter("subfolder"))
         assertEquals("temp", url.queryParameter("type"))
@@ -154,7 +154,7 @@ class ComfyUiClientTest {
         val ref = client().uploadImage(byteArrayOf(1, 2, 3), "cat.png", overwrite = true)
         assertEquals(FileRef("cat (1).png", "", "input"), ref)
         val req = server.takeRequest()
-        assertEquals("/upload/image", req.url.encodedPath)
+        assertEquals("/api/upload/image", req.url.encodedPath)
         assertTrue(req.headers["Content-Type"]!!.startsWith("multipart/form-data"))
         val body = req.text()
         assertTrue(body.contains("name=\"image\"; filename=\"cat.png\""), body)
@@ -183,7 +183,7 @@ class ComfyUiClientTest {
         server.enqueue(MockResponse.Builder().build())
         client().interrupt("p9")
         val req = server.takeRequest()
-        assertEquals("/interrupt", req.url.encodedPath)
+        assertEquals("/api/interrupt", req.url.encodedPath)
         assertEquals("""{"prompt_id":"p9"}""", req.text())
     }
 
@@ -203,8 +203,10 @@ class ComfyUiClientTest {
         private var historyCalls = 0
 
         override fun dispatch(request: RecordedRequest): MockResponse {
-            val path = request.url.encodedPath
-            paths.add("${request.method} $path")
+            val raw = request.url.encodedPath
+            paths.add("${request.method} $raw")
+            // Like a current ComfyUI, answer core routes with or without the /api prefix.
+            val path = raw.removePrefix("/api")
             bodies.add("${request.method} $path ${request.text()}")
             if (path == "/ws") wsClientIds.add(request.url.queryParameter("clientId") ?: "")
             return when {
@@ -258,7 +260,7 @@ class ComfyUiClientTest {
             kinds,
         )
         assertEquals("image/png", (seen[4] as ComfyEvent.Preview).mimeType)
-        assertEquals(listOf("GET /ws", "POST /prompt", "GET /history/p1", "GET /history/p1"), fake.paths.toList())
+        assertEquals(listOf("GET /ws", "POST /api/prompt", "GET /api/history/p1", "GET /api/history/p1"), fake.paths.toList())
         // run() uses its own socket client id, not the client's, and queues with that same id.
         val wsId = fake.wsClientIds.single()
         assertTrue(wsId != "c1" && wsId.isNotEmpty())
@@ -297,7 +299,7 @@ class ComfyUiClientTest {
         server.dispatcher = fake
         val h = withTimeout(10.seconds) { client().run(workflow, promptId = "p1", pollInterval = 20.milliseconds) }
         assertTrue(h.succeeded)
-        assertEquals(listOf("GET /ws", "POST /prompt", "GET /history/p1", "GET /history/p1", "GET /history/p1"), fake.paths.toList())
+        assertEquals(listOf("GET /ws", "POST /api/prompt", "GET /api/history/p1", "GET /api/history/p1", "GET /api/history/p1"), fake.paths.toList())
     }
 
     @Test

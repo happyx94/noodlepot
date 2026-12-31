@@ -65,7 +65,9 @@ class CleanupTest {
         fun count(call: String) = calls.count { it == call }
 
         override fun dispatch(request: RecordedRequest): MockResponse {
-            val path = request.url.encodedPath
+            // Like any tagged ComfyUI, answer core routes with or without the /api prefix. The jobs cancel route
+            // isn't here, so these tests cover servers older than 0.26.0.
+            val path = request.url.encodedPath.removePrefix("/api")
             val call = "${request.method} $path"
             calls.add(call)
             val slow = { r: MockResponse ->

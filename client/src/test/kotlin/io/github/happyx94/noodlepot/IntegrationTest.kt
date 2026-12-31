@@ -13,6 +13,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -197,7 +198,13 @@ class IntegrationTest {
      * blocker keeps it pending meanwhile.
      */
     @Test
-    fun promptLandingAfterTheFirstCleanupCheckIsRemoved(): Unit = runBlocking {
+    fun promptLandingAfterTheFirstCleanupCheckIsRemoved() = lateQueueRequest(oldCalls = false)
+
+    /** The same on the older cleanup calls, a queue delete and a queue check, as on servers before 0.26.0. */
+    @Test
+    fun promptLandingAfterTheFirstCleanupCheckIsRemovedOnOldCalls() = lateQueueRequest(oldCalls = true)
+
+    private fun lateQueueRequest(oldCalls: Boolean): Unit = runBlocking {
         assumeTrue(url.isNotBlank(), "COMFYUI_URL not set")
         val plain = OkHttpClient()
         val gated = CompletableDeferred<Unit>()
@@ -213,8 +220,9 @@ class IntegrationTest {
                     while (!chain.call().isCanceled()) Thread.sleep(5)
                     throw IOException("Canceled")
                 }
-                // The queue request never answered, so the first /queue check is cleanup's first pass.
-                req.method == "GET" && path.endsWith("/queue") && !late.isCompleted -> {
+                // The queue request never answered, so the first jobs cancel call or /queue check is the end of
+                // cleanup's first pass.
+                !late.isCompleted && (req.method == "GET" && path.endsWith("/queue") || isJobsCancel(req)) -> {
                     val res = chain.proceed(req)
                     late.complete(runCatching { plain.newCall(held.get()).execute().use { it.code } }.getOrDefault(-1))
                     res
@@ -224,6 +232,7 @@ class IntegrationTest {
         }
         val comfy = ComfyUiClient(url)
         val gatedComfy = ComfyUiClient(url, OkHttpClient.Builder().addInterceptor(gate).build())
+        if (oldCalls) gatedComfy.useOldCancelCalls()
         val input = comfy.uploadImage(solidPng(0x996633), "noodlepot-late.png", overwrite = true)
 
         withTimeout(3.minutes) {
@@ -251,6 +260,62 @@ class IntegrationTest {
             assertTrue(first.await().exceptionOrNull() is ExecutionInterruptedException)
             delay(500)
             assertNull(comfy.history(lateId), "late prompt ran anyway")
+            assertEquals(!oldCalls, gatedComfy.usesJobsCancel)
+        }
+    }
+
+    private fun isJobsCancel(req: Request) =
+        req.method == "POST" && req.url.encodedPath.let { it.contains("/api/jobs/") && it.endsWith("/cancel") }
+
+    /**
+     * cancelPrompt drops a pending prompt without touching the one running in front of it, stops a running one,
+     * and gives false for finished and unknown ids.
+     */
+    @Test
+    fun cancelPromptOnJobsApi() = cancelPromptCase(oldCalls = false)
+
+    /** The same on the older calls: a queue delete, and an interrupt by id for the running one. */
+    @Test
+    fun cancelPromptOnOldCalls() = cancelPromptCase(oldCalls = true)
+
+    private fun cancelPromptCase(oldCalls: Boolean): Unit = runBlocking {
+        assumeTrue(url.isNotBlank(), "COMFYUI_URL not set")
+        val comfy = ComfyUiClient(url)
+        if (oldCalls) comfy.useOldCancelCalls()
+        withTimeout(3.minutes) {
+            val blocker = comfy.queuePrompt(blocker(), UUID.randomUUID().toString()).promptId
+            val waiting = comfy.queuePrompt(blocker(), UUID.randomUUID().toString()).promptId
+            val started = withTimeoutOrNull(60.seconds) {
+                while (comfy.queue().running.none { it.promptId == blocker }) delay(50)
+            }
+            assertNotNull(started, "the blocker never started: ${comfy.queue()}")
+
+            assertTrue(comfy.cancelPrompt(waiting))
+            val q = comfy.queue()
+            assertTrue((q.running + q.pending).none { it.promptId == waiting }, "pending prompt still queued: $q")
+            assertTrue(q.running.any { it.promptId == blocker }, "cancelling the pending prompt stopped the blocker: $q")
+
+            assertTrue(comfy.cancelPrompt(blocker))
+            // ComfyUI acts on an interrupt between nodes, and one blur can outlast the wait on a slow machine.
+            val gone = withTimeoutOrNull(20.seconds) {
+                while (comfy.queue().running.any { it.promptId == blocker }) delay(100)
+            }
+            assertNotNull(gone, "still running after cancel: ${comfy.queue()}")
+            val h = withTimeoutOrNull(20.seconds) {
+                var e = comfy.history(blocker)
+                while (e == null || e.statusText == null) {
+                    delay(100)
+                    e = comfy.history(blocker)
+                }
+                e
+            }
+            assertNotNull(h, "no history for the cancelled prompt")
+            assertTrue(h!!.messages.any { it.event == "execution_interrupted" }, h.toString())
+            assertEquals(!oldCalls, comfy.usesJobsCancel)
+
+            assertFalse(comfy.cancelPrompt(blocker), "finished prompt")
+            assertFalse(comfy.cancelPrompt(UUID.randomUUID().toString()), "unknown prompt")
+            assertNull(comfy.history(waiting), "cancelled pending prompt ran anyway")
         }
     }
 

@@ -84,7 +84,7 @@ jobs:
         run: |
           nohup python main.py --cpu --listen 127.0.0.1 --port 8188 > ../comfyui.log 2>&1 &
           for i in $(seq 1 120); do
-            if curl -fsS http://127.0.0.1:8188/system_stats > /dev/null; then echo "up after ${i}s"; exit 0; fi
+            if curl -fsS http://127.0.0.1:8188/api/system_stats > /dev/null; then echo "up after ${i}s"; exit 0; fi
             sleep 1
           done
           cat ../comfyui.log; exit 1
@@ -106,7 +106,11 @@ jobs:
       - name: Check the tests ran
         run: |
           f=client/build/test-results/test/TEST-io.github.happyx94.noodlepot.IntegrationTest.xml
-          grep -q 'tests="6"' "$f" && grep -q 'skipped="0"' "$f" && grep -q 'failures="0"' "$f" && grep -q 'errors="0"' "$f" || { cat "$f"; exit 1; }
+          grep -q 'tests="9"' "$f" && grep -q 'skipped="0"' "$f" && grep -q 'failures="0"' "$f" && grep -q 'errors="0"' "$f" || { cat "$f"; exit 1; }
+
+      - name: No unprefixed routes used
+        run: |
+          if grep -n "without the /api prefix" comfyui.log; then echo "the client called a deprecated unprefixed route"; exit 1; fi
 
       - name: Server log
         if: always()

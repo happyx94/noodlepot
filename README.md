@@ -58,20 +58,31 @@ comfy.events().collect { e ->
 
 The server sends prompt events to the socket whose client id queued the prompt. Prompts queued through the same `ComfyUiClient` (or one with the same `clientId`) show up there. Messages the library doesn't model yet arrive as `ComfyEvent.Unknown` with the raw data.
 
+## Cancel a prompt
+
+```kotlin
+val stopped = comfy.cancelPrompt(promptId)
+```
+
+`cancelPrompt` stops a prompt whether it's pending or running, and returns false when there was nothing to cancel (finished or unknown id). On ComfyUI 0.26.0 and newer it uses `POST /api/jobs/{id}/cancel`, which the server checks and acts on in one step. Older servers get a queue delete and, only if the prompt is listed as running, an interrupt by id. When the server checks the id (0.26.0 on, or 0.3.57 on with the older calls) it waits up to about 5s for a running prompt to stop, resending the cancel meanwhile. Use lowercase UUIDs as prompt ids (the default) so the client can tell when a server has no jobs API.
+
 ## Other calls
 
 | Call | Endpoint |
 | --- | --- |
-| `queuePrompt(workflow)` | `POST /prompt` |
-| `queue()`, `deleteFromQueue(ids)`, `clearQueue()` | `/queue` |
-| `interrupt(promptId)` | `POST /interrupt` |
-| `history(maxItems)`, `history(promptId)`, `deleteHistory(ids)`, `clearHistory()` | `/history` |
-| `view(file)`, `download(file, out)`, `viewUrl(file)` | `GET /view` |
-| `uploadImage(...)`, `uploadMask(...)` | `/upload/image`, `/upload/mask` |
-| `objectInfo()`, `objectInfo(nodeClass)` | `/object_info` |
-| `systemStats()` | `/system_stats` |
-| `modelFolders()`, `models(folder)`, `embeddings()` | `/models`, `/embeddings` |
-| `free(unloadModels, freeMemory)` | `POST /free` |
+| `queuePrompt(workflow)` | `POST /api/prompt` |
+| `queue()`, `deleteFromQueue(ids)`, `clearQueue()` | `/api/queue` |
+| `interrupt(promptId)` | `POST /api/interrupt` |
+| `cancelPrompt(promptId)` | `POST /api/jobs/{id}/cancel`, or the queue and interrupt calls |
+| `history(maxItems)`, `history(promptId)`, `deleteHistory(ids)`, `clearHistory()` | `/api/history` |
+| `view(file)`, `download(file, out)`, `viewUrl(file)` | `GET /api/view` |
+| `uploadImage(...)`, `uploadMask(...)` | `/api/upload/image`, `/api/upload/mask` |
+| `objectInfo()`, `objectInfo(nodeClass)` | `/api/object_info` |
+| `systemStats()` | `/api/system_stats` |
+| `modelFolders()`, `models(folder)`, `embeddings()` | `/api/models`, `/api/embeddings` |
+| `free(unloadModels, freeMemory)` | `POST /api/free` |
+
+Every tagged ComfyUI release serves these under `/api`, and 0.50.0 deprecates the unprefixed copies. If a server or proxy only answers the old paths, the first 404 makes the client check `/system_stats`, and from then on it uses the old paths (`viewUrl` too). The websocket stays at `/ws`.
 
 Responses that vary a lot between servers and custom nodes (`objectInfo`, history `raw`, node outputs) are returned as kotlinx.serialization `JsonObject`s instead of fixed classes.
 
@@ -93,7 +104,7 @@ OkHttp's default read timeout is 10 seconds. `/object_info` on a server with man
 ## Compatibility
 
 - JVM 11+ and Android. Built with Kotlin 2.4, so Kotlin callers need 2.3 or newer.
-- Tested in CI against ComfyUI v0.50.0 running on CPU: upload, run, websocket events, download and a rejected prompt.
+- Tested in CI against ComfyUI v0.50.0 running on CPU: upload, run, websocket events, download, a rejected prompt and cancelling on both the jobs API and the older calls.
 
 ## Other languages
 
